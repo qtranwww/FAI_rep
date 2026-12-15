@@ -13,6 +13,7 @@ import {
 import { createPortal } from 'react-dom'
 import { useAppDispatch, useAppSelector } from '../app/hooks'
 import {
+  applyFiltering,
   beginFollowUp,
   clearSelectionAnchor,
   completeSelection,
@@ -192,7 +193,7 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
               <button type="button" onClick={() => dispatch(beginFollowUp())}>
                 Ask Question
               </button>
-              <button type="button" disabled>
+              <button type="button" onClick={() => dispatch(applyFiltering())}>
                 Filtering
               </button>
             </div>,

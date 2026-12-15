@@ -18,6 +18,25 @@ export interface PointerPosition {
   y: number
 }
 
+export interface FixturePredicate {
+  field: 'publication_year'
+  operator: 'between'
+  value: YearSelection
+}
+
+export interface FixtureAnalysisPlan {
+  source: 'demo_publications'
+  dimension: 'publication_year'
+  metric: 'publication_count'
+  chartType: 'line'
+  fixedPredicates: FixturePredicate[]
+  linkedDimension: 'publication_year' | null
+}
+
+export interface EffectiveParameters {
+  linkedSelection: YearSelection | null
+}
+
 export interface AnalysisArtifact {
   id: string
   kind: 'root' | 'child'
@@ -26,6 +45,7 @@ export interface AnalysisArtifact {
   description: string
   sourceLabel: string
   prompt: string
+  plan: FixtureAnalysisPlan
   position: Position
   linkedSelection: YearSelection | null
   data: PublicationDatum[]

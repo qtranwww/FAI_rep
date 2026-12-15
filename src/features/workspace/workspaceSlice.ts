@@ -4,9 +4,11 @@ import {
   createDemoRoot,
   DEMO_PROMPT,
   isSupportedDemoPrompt,
+  recomputeDemoChild,
 } from './demoAnalysis'
 import type {
   AnalysisArtifact,
+  EffectiveParameters,
   HistoryEntry,
   PointerPosition,
   Position,
@@ -18,6 +20,8 @@ interface WorkspaceState {
   root: AnalysisArtifact | null
   children: AnalysisArtifact[]
   currentSelection: YearSelection | null
+  lastAppliedFilter: YearSelection | null
+  effectiveParameters: Record<string, EffectiveParameters>
   selectionAnchor: PointerPosition | null
   pendingSelection: YearSelection | null
   followUpActive: boolean
@@ -30,6 +34,8 @@ const initialState: WorkspaceState = {
   root: null,
   children: [],
   currentSelection: null,
+  lastAppliedFilter: null,
+  effectiveParameters: {},
   selectionAnchor: null,
   pendingSelection: null,
   followUpActive: false,
@@ -92,6 +98,9 @@ const workspaceSlice = createSlice({
         )
 
         state.children.push(child)
+        state.effectiveParameters[child.id] = {
+          linkedSelection: { ...selection },
+        }
         state.prompt = ''
         state.followUpActive = false
         state.pendingSelection = null
@@ -170,6 +179,40 @@ const workspaceSlice = createSlice({
     clearSelectionAnchor(state) {
       state.selectionAnchor = null
     },
+    applyFiltering(state) {
+      if (!state.root || !state.currentSelection) {
+        return
+      }
+
+      const selection = { ...state.currentSelection }
+      state.selectionAnchor = null
+
+      if (state.children.length === 0) {
+        addHistory(state, 'error', 'No child analyses to filter.')
+        return
+      }
+
+      const childIds = state.children.map((child) => child.id)
+      state.children = state.children.map((child) => {
+        const updatedChild = recomputeDemoChild(
+          state.root as AnalysisArtifact,
+          child,
+          selection,
+        )
+
+        state.effectiveParameters[child.id] = {
+          linkedSelection: { ...selection },
+        }
+
+        return updatedChild
+      })
+      state.lastAppliedFilter = { ...selection }
+      addHistory(
+        state,
+        'success',
+        `Filtered ${childIds.join(', ')} to ${selection.startYear}-${selection.endYear}.`,
+      )
+    },
     beginFollowUp(state) {
       if (!state.root || !state.currentSelection) {
         return
@@ -184,6 +227,7 @@ const workspaceSlice = createSlice({
 })
 
 export const {
+  applyFiltering,
   beginFollowUp,
   clearSelectionAnchor,
   completeSelection,

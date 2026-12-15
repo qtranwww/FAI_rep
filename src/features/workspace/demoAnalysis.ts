@@ -2,6 +2,24 @@ import type { AnalysisArtifact, Position, YearSelection } from './types'
 
 export const DEMO_PROMPT = 'demo'
 
+const ROOT_PLAN = {
+  source: 'demo_publications',
+  dimension: 'publication_year',
+  metric: 'publication_count',
+  chartType: 'line',
+  fixedPredicates: [],
+  linkedDimension: null,
+} as const
+
+const CHILD_PLAN = {
+  source: 'demo_publications',
+  dimension: 'publication_year',
+  metric: 'publication_count',
+  chartType: 'line',
+  fixedPredicates: [],
+  linkedDimension: 'publication_year',
+} as const
+
 const DEMO_PUBLICATIONS = [
   { year: 2020, publicationCount: 5120 },
   { year: 2021, publicationCount: 5348 },
@@ -28,6 +46,7 @@ export function createDemoRoot(prompt: string): AnalysisArtifact {
     description: '[Description]',
     sourceLabel: 'Demo fixture data',
     prompt,
+    plan: { ...ROOT_PLAN, fixedPredicates: [] },
     position: { x: 120, y: 80 },
     linkedSelection: null,
     data: DEMO_PUBLICATIONS.map((datum) => ({ ...datum })),
@@ -50,7 +69,27 @@ export function createDemoChild(
     description: '[Description]',
     sourceLabel: 'Demo fixture data',
     prompt,
+    plan: { ...CHILD_PLAN, fixedPredicates: [] },
     position,
+    linkedSelection: { ...selection },
+    data: root.data
+      .filter(
+        (datum) =>
+          datum.year >= selection.startYear && datum.year <= selection.endYear,
+      )
+      .map((datum) => ({ ...datum })),
+  }
+}
+
+export function recomputeDemoChild(
+  root: AnalysisArtifact,
+  child: AnalysisArtifact,
+  selection: YearSelection,
+): AnalysisArtifact {
+  return {
+    ...child,
+    title: `${selection.startYear}-${selection.endYear}`,
+    description: '[Description]',
     linkedSelection: { ...selection },
     data: root.data
       .filter(
