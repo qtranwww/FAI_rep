@@ -85,6 +85,7 @@ const workspaceSlice = createSlice({
           submittedPrompt,
           selection,
           state.children.length,
+          state.children,
         )
 
         state.children.push(child)

@@ -13,6 +13,7 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
+  overflow: hidden;
   border-right: 1px solid #b8bdb9;
   background: #fbfbf8;
   box-shadow: 3px 0 10px rgba(30, 39, 33, 0.08);
@@ -23,6 +24,24 @@
   flex: 1;
   padding: 18px 14px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: #aeb5af #eef0ed;
+  scrollbar-gutter: stable;
+  scrollbar-width: auto;
+}
+
+.history::-webkit-scrollbar {
+  width: 11px;
+}
+
+.history::-webkit-scrollbar-track {
+  background: #eef0ed;
+}
+
+.history::-webkit-scrollbar-thumb {
+  border: 3px solid #eef0ed;
+  border-radius: 999px;
+  background: #aeb5af;
 }
 
 .history-entry {
@@ -74,13 +93,6 @@
   padding: 18px 18px 16px;
   border-top: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.72);
-}
-
-.prompt__context {
-  margin: 0 2px 8px;
-  color: #687069;
-  font-size: 12px;
-  font-weight: 650;
 }
 
 .prompt__field {
@@ -299,6 +311,67 @@
   border-color: #d8dcd8;
   color: #9ba19c;
   background: #f1f3f0;
+}
+
+.inline-question {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #d7ddd8;
+  border-radius: 9px;
+  background: #f8faf8;
+}
+
+.inline-question > span {
+  grid-column: 1 / -1;
+  color: #59635c;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.inline-question textarea {
+  width: 100%;
+  min-height: 62px;
+  resize: vertical;
+  padding: 9px 10px;
+  border: 1px solid #cfd6d0;
+  border-radius: 7px;
+  outline: none;
+  color: var(--ink);
+  background: #fff;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.inline-question textarea::placeholder {
+  color: #a4aaa5;
+}
+
+.inline-question textarea:focus {
+  border-color: #708578;
+  box-shadow: 0 0 0 3px rgba(70, 100, 80, 0.09);
+}
+
+.inline-question button {
+  align-self: end;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  color: #fff;
+  background: #315c48;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.inline-question button:disabled {
+  cursor: not-allowed;
+  color: #aeb3af;
+  background: #e5e8e5;
 }
 
 .vega-chart {

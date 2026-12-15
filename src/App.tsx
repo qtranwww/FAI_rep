@@ -1,8 +1,6 @@
 import {
   useCallback,
-  useEffect,
   useMemo,
-  useRef,
   type FormEvent,
   type KeyboardEvent,
 } from 'react'
@@ -41,17 +39,9 @@ function SendIcon() {
 
 function Sidebar() {
   const dispatch = useAppDispatch()
-  const { followUpActive, history, pendingSelection, prompt, root } =
-    useAppSelector((state) => state.workspace)
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const inputDisabled = root !== null && !followUpActive
+  const { history, prompt, root } = useAppSelector((state) => state.workspace)
+  const inputDisabled = root !== null
   const submitDisabled = inputDisabled || !prompt.trim()
-
-  useEffect(() => {
-    if (followUpActive) {
-      textareaRef.current?.focus()
-    }
-  }, [followUpActive])
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -85,26 +75,14 @@ function Sidebar() {
       </div>
 
       <form className="prompt" onSubmit={handleSubmit}>
-        {followUpActive && pendingSelection ? (
-          <div className="prompt__context">
-            {pendingSelection.startYear}-{pendingSelection.endYear}
-          </div>
-        ) : null}
         <div className="prompt__field">
           <textarea
-            ref={textareaRef}
             id="analysis-prompt"
             aria-label="Enter prompt"
-            value={prompt}
+            value={root ? '' : prompt}
             onChange={(event) => dispatch(setPrompt(event.target.value))}
             onKeyDown={handleKeyDown}
-            placeholder={
-              followUpActive
-                ? 'Enter follow-up:'
-                : inputDisabled
-                  ? 'Select years.'
-                  : 'Enter prompt:'
-            }
+            placeholder={inputDisabled ? 'Select years.' : 'Enter prompt:'}
             rows={3}
             disabled={inputDisabled}
           />
@@ -142,12 +120,34 @@ function AnalysisCanvas() {
   const edges = useMemo<Edge[]>(
     () =>
       root
-        ? children.map((child) => ({
-            id: `${root.id}-${child.id}`,
-            source: root.id,
-            target: child.id,
-            type: 'smoothstep',
-          }))
+        ? children.map((child) => {
+            const deltaX = child.position.x - root.position.x
+            const deltaY = child.position.y - root.position.y
+            const horizontal = Math.abs(deltaX) >= Math.abs(deltaY)
+            const sourceHandle = horizontal
+              ? deltaX >= 0
+                ? 'source-right'
+                : 'source-left'
+              : deltaY >= 0
+                ? 'source-bottom'
+                : 'source-top'
+            const targetHandle = horizontal
+              ? deltaX >= 0
+                ? 'target-left'
+                : 'target-right'
+              : deltaY >= 0
+                ? 'target-top'
+                : 'target-bottom'
+
+            return {
+              id: `${root.id}-${child.id}`,
+              source: root.id,
+              sourceHandle,
+              target: child.id,
+              targetHandle,
+              type: 'smoothstep',
+            }
+          })
         : [],
     [children, root],
   )

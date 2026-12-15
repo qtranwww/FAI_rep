@@ -30,19 +30,22 @@ function selectionFromSignal(
     return null
   }
 
-  const lowerBound = Math.min(range[0], range[1])
-  const upperBound = Math.max(range[0], range[1])
-  const selectedYears = data
-    .map((datum) => datum.year)
-    .filter((year) => year >= lowerBound && year <= upperBound)
+  const years = data.map((datum) => datum.year)
 
-  if (selectedYears.length === 0) {
+  if (years.length === 0) {
     return null
   }
 
+  const nearestYear = (value: number) =>
+    years.reduce((nearest, year) =>
+      Math.abs(year - value) < Math.abs(nearest - value) ? year : nearest,
+    )
+  const firstYear = nearestYear(range[0])
+  const secondYear = nearestYear(range[1])
+
   return {
-    startYear: Math.min(...selectedYears),
-    endYear: Math.max(...selectedYears),
+    startYear: Math.min(firstYear, secondYear),
+    endYear: Math.max(firstYear, secondYear),
   }
 }
 
@@ -85,7 +88,7 @@ export function VegaLineChart({
         : {}),
       mark: {
         type: 'line',
-        point: { filled: true, size: 72 },
+        point: { filled: true, size: 96, cursor: 'crosshair' },
         color: '#376752',
         strokeWidth: 2.5,
       },

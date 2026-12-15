@@ -1,9 +1,15 @@
 import { Handle, Position as FlowPosition, type Node, type NodeProps } from '@xyflow/react'
-import { useCallback } from 'react'
+import {
+  useCallback,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react'
 import { useAppDispatch, useAppSelector } from '../app/hooks'
 import {
   beginFollowUp,
   setCurrentSelection,
+  setPrompt,
+  submitPrompt,
 } from '../features/workspace/workspaceSlice'
 import type {
   AnalysisArtifact,
@@ -23,17 +29,56 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   const currentSelection = useAppSelector(
     (state) => state.workspace.currentSelection,
   )
+  const { followUpActive, pendingSelection, prompt } = useAppSelector(
+    (state) => state.workspace,
+  )
   const handleSelectionChange = useCallback(
     (selection: YearSelection | null) => {
       dispatch(setCurrentSelection(selection))
     },
     [dispatch],
   )
+  const submitDisabled = !prompt.trim()
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+
+    if (!submitDisabled) {
+      dispatch(submitPrompt())
+    }
+  }
+
+  function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+
+      if (!submitDisabled) {
+        dispatch(submitPrompt())
+      }
+    }
+  }
 
   return (
     <article className="analysis-node">
       {artifact.kind === 'child' ? (
-        <Handle type="target" position={FlowPosition.Left} />
+        <>
+          <Handle id="target-top" type="target" position={FlowPosition.Top} />
+          <Handle
+            id="target-right"
+            type="target"
+            position={FlowPosition.Right}
+          />
+          <Handle
+            id="target-bottom"
+            type="target"
+            position={FlowPosition.Bottom}
+          />
+          <Handle
+            id="target-left"
+            type="target"
+            position={FlowPosition.Left}
+          />
+        </>
       ) : null}
       <header className="analysis-node__header">
         <span>{artifact.id}</span>
@@ -66,9 +111,48 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
             </div>
           </div>
         ) : null}
+        {artifact.kind === 'root' && followUpActive && pendingSelection ? (
+          <form
+            className="inline-question nodrag nowheel nopan"
+            onSubmit={handleSubmit}
+          >
+            <span>
+              {pendingSelection.startYear}-{pendingSelection.endYear}
+            </span>
+            <textarea
+              aria-label="Enter follow-up"
+              value={prompt}
+              onChange={(event) => dispatch(setPrompt(event.target.value))}
+              onKeyDown={handleKeyDown}
+              placeholder="Enter follow-up:"
+              rows={2}
+              autoFocus
+            />
+            <button type="submit" disabled={submitDisabled}>
+              Send
+            </button>
+          </form>
+        ) : null}
       </div>
       {artifact.kind === 'root' ? (
-        <Handle type="source" position={FlowPosition.Right} />
+        <>
+          <Handle id="source-top" type="source" position={FlowPosition.Top} />
+          <Handle
+            id="source-right"
+            type="source"
+            position={FlowPosition.Right}
+          />
+          <Handle
+            id="source-bottom"
+            type="source"
+            position={FlowPosition.Bottom}
+          />
+          <Handle
+            id="source-left"
+            type="source"
+            position={FlowPosition.Left}
+          />
+        </>
       ) : null}
     </article>
   )
