@@ -21,7 +21,53 @@
 .history {
   min-height: 0;
   flex: 1;
+  padding: 18px 14px;
   overflow-y: auto;
+}
+
+.history-entry {
+  margin-bottom: 12px;
+  color: #303832;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.history-entry p {
+  margin: 0;
+}
+
+.history-entry.question {
+  margin-left: 22px;
+  padding: 10px 12px;
+  border-radius: 11px 11px 3px 11px;
+  background: #e9ede9;
+}
+
+.history-entry__label {
+  display: block;
+  margin-bottom: 3px;
+  color: #697169;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.history-entry.success,
+.history-entry.error {
+  padding: 9px 10px;
+  border-left: 3px solid;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.74);
+}
+
+.history-entry.success {
+  border-color: #4d8065;
+}
+
+.history-entry.error {
+  border-color: #b65f55;
+  color: #7a352f;
 }
 
 .prompt {
@@ -64,6 +110,12 @@
     0 8px 24px rgba(43, 54, 46, 0.06);
 }
 
+.prompt textarea:disabled {
+  cursor: not-allowed;
+  color: #858b86;
+  background: #f4f5f3;
+}
+
 .prompt button {
   position: absolute;
   right: 10px;
@@ -75,6 +127,13 @@
   place-items: center;
   border: 0;
   border-radius: 9px;
+  color: #fff;
+  background: #315c48;
+  transition: background 150ms ease;
+}
+
+.prompt button:not(:disabled):hover {
+  background: #244a38;
 }
 
 .prompt button:disabled {
@@ -139,6 +198,84 @@
 
 .canvas .react-flow__controls-button svg {
   fill: #222;
+}
+
+.analysis-node {
+  width: 520px;
+  overflow: hidden;
+  border: 1px solid #cbd0cc;
+  border-radius: 12px;
+  color: var(--ink);
+  background: #fff;
+  box-shadow: 0 12px 34px rgba(35, 45, 38, 0.12);
+}
+
+.analysis-node__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 42px;
+  padding: 0 16px;
+  border-bottom: 1px solid #e3e6e3;
+  color: #414a43;
+  background: #f5f7f4;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.fixture-label {
+  padding: 4px 7px;
+  border: 1px solid #d9c794;
+  border-radius: 999px;
+  color: #705b25;
+  background: #fff9e8;
+  font-size: 10px;
+  font-weight: 650;
+}
+
+.analysis-node__body {
+  padding: 18px 20px 16px;
+}
+
+.analysis-node__body h2 {
+  margin: 0;
+  color: #202722;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.analysis-node__body > p {
+  margin: 6px 0 14px;
+  color: #687069;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.vega-chart {
+  width: 100%;
+  min-height: 250px;
+}
+
+.vega-chart .vega-embed,
+.vega-chart .vega-embed > div,
+.vega-chart svg {
+  width: 100%;
+}
+
+.chart-error {
+  display: grid;
+  min-height: 250px;
+  margin: 0;
+  place-items: center;
+  color: #8b3e36;
+  font-size: 13px;
+}
+
+.react-flow__node-analysis.selected .analysis-node {
+  border-color: #789383;
+  box-shadow:
+    0 0 0 2px rgba(71, 104, 84, 0.14),
+    0 12px 34px rgba(35, 45, 38, 0.12);
 }
 
 @media (max-width: 700px) {
