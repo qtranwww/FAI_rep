@@ -1,4 +1,4 @@
-import type { AnalysisArtifact } from './types'
+import type { AnalysisArtifact, YearSelection } from './types'
 
 export const DEMO_PROMPT = 'demo'
 
@@ -23,11 +23,41 @@ export function createDemoRoot(prompt: string): AnalysisArtifact {
   return {
     id: 'BM1',
     kind: 'root',
+    parentId: null,
     title: 'Publications by year',
     description: '[Description]',
     sourceLabel: 'Demo fixture data',
     prompt,
     position: { x: 120, y: 80 },
+    linkedSelection: null,
     data: DEMO_PUBLICATIONS.map((datum) => ({ ...datum })),
+  }
+}
+
+export function createDemoChild(
+  root: AnalysisArtifact,
+  prompt: string,
+  selection: YearSelection,
+  childIndex: number,
+): AnalysisArtifact {
+  return {
+    id: `BM${childIndex + 2}`,
+    kind: 'child',
+    parentId: root.id,
+    title: `${selection.startYear}-${selection.endYear}`,
+    description: '[Description]',
+    sourceLabel: 'Demo fixture data',
+    prompt,
+    position: {
+      x: root.position.x + 650,
+      y: root.position.y + childIndex * 390,
+    },
+    linkedSelection: { ...selection },
+    data: root.data
+      .filter(
+        (datum) =>
+          datum.year >= selection.startYear && datum.year <= selection.endYear,
+      )
+      .map((datum) => ({ ...datum })),
   }
 }

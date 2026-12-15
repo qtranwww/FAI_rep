@@ -1,13 +1,56 @@
 import { useEffect, useRef, useState } from 'react'
 import embed, { type Result } from 'vega-embed'
 import type { TopLevelSpec } from 'vega-lite'
-import type { PublicationDatum } from '../features/workspace/types'
+import type {
+  PublicationDatum,
+  YearSelection,
+} from '../features/workspace/types'
 
 interface VegaLineChartProps {
   data: PublicationDatum[]
+  selectionEnabled?: boolean
+  onSelectionChange?: (selection: YearSelection | null) => void
 }
 
-export function VegaLineChart({ data }: VegaLineChartProps) {
+function selectionFromSignal(
+  value: unknown,
+  data: PublicationDatum[],
+): YearSelection | null {
+  if (!value || typeof value !== 'object') {
+    return null
+  }
+
+  const ranges = Object.values(value).filter(
+    (candidate): candidate is number[] =>
+      Array.isArray(candidate) && candidate.every(Number.isFinite),
+  )
+  const range = ranges[0]
+
+  if (!range || range.length < 2) {
+    return null
+  }
+
+  const lowerBound = Math.min(range[0], range[1])
+  const upperBound = Math.max(range[0], range[1])
+  const selectedYears = data
+    .map((datum) => datum.year)
+    .filter((year) => year >= lowerBound && year <= upperBound)
+
+  if (selectedYears.length === 0) {
+    return null
+  }
+
+  return {
+    startYear: Math.min(...selectedYears),
+    endYear: Math.max(...selectedYears),
+  }
+}
+
+export function VegaLineChart({
+  data,
+  selectionEnabled = false,
+  onSelectionChange,
+}: VegaLineChartProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState(false)
 
@@ -20,6 +63,9 @@ export function VegaLineChart({ data }: VegaLineChartProps) {
 
     let result: Result | undefined
     let disposed = false
+    const selectionListener = (_name: string, value: unknown) => {
+      onSelectionChange?.(selectionFromSignal(value, data))
+    }
 
     const spec: TopLevelSpec = {
       $schema: 'https://vega.github.io/schema/vega-lite/v6.json',
@@ -27,6 +73,16 @@ export function VegaLineChart({ data }: VegaLineChartProps) {
       height: 220,
       autosize: { type: 'fit', contains: 'padding' },
       data: { values: data.map((datum) => ({ ...datum })) },
+      ...(selectionEnabled
+        ? {
+            params: [
+              {
+                name: 'yearBrush',
+                select: { type: 'interval', encodings: ['x'] },
+              },
+            ],
+          }
+        : {}),
       mark: {
         type: 'line',
         point: { filled: true, size: 72 },
@@ -36,9 +92,10 @@ export function VegaLineChart({ data }: VegaLineChartProps) {
       encoding: {
         x: {
           field: 'year',
-          type: 'ordinal',
+          type: 'quantitative',
           title: 'Publication year',
-          axis: { labelAngle: 0 },
+          scale: { zero: false },
+          axis: { format: 'd', labelAngle: 0, tickMinStep: 1 },
         },
         y: {
           field: 'publicationCount',
@@ -47,7 +104,7 @@ export function VegaLineChart({ data }: VegaLineChartProps) {
           scale: { zero: false },
         },
         tooltip: [
-          { field: 'year', type: 'ordinal', title: 'Year' },
+          { field: 'year', type: 'quantitative', title: 'Year', format: 'd' },
           {
             field: 'publicationCount',
             type: 'quantitative',
@@ -66,6 +123,16 @@ export function VegaLineChart({ data }: VegaLineChartProps) {
           titleColor: '#353d37',
           titleFontWeight: 600,
         },
+        selection: {
+          interval: {
+            mark: {
+              fill: '#6f907f',
+              fillOpacity: 0.16,
+              stroke: '#315c48',
+              strokeWidth: 1.25,
+            },
+          },
+        },
       },
     }
 
@@ -82,6 +149,10 @@ export function VegaLineChart({ data }: VegaLineChartProps) {
         }
 
         result = embedResult
+
+        if (selectionEnabled) {
+          result.view.addSignalListener('yearBrush', selectionListener)
+        }
       })
       .catch((caughtError: unknown) => {
         console.error('Failed to render the demo chart.', caughtError)
@@ -93,9 +164,14 @@ export function VegaLineChart({ data }: VegaLineChartProps) {
 
     return () => {
       disposed = true
+
+      if (result && selectionEnabled) {
+        result.view.removeSignalListener('yearBrush', selectionListener)
+      }
+
       result?.finalize()
     }
-  }, [data])
+  }, [data, onSelectionChange, selectionEnabled])
 
   if (error) {
     return <p className="chart-error">The demo chart could not be rendered.</p>

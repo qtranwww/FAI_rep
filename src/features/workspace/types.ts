@@ -8,14 +8,21 @@ export interface Position {
   y: number
 }
 
+export interface YearSelection {
+  startYear: number
+  endYear: number
+}
+
 export interface AnalysisArtifact {
   id: string
-  kind: 'root'
+  kind: 'root' | 'child'
+  parentId: string | null
   title: string
   description: string
   sourceLabel: string
   prompt: string
   position: Position
+  linkedSelection: YearSelection | null
   data: PublicationDatum[]
 }
 

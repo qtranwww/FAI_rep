@@ -1,9 +1,17 @@
-import { useCallback, useMemo, type FormEvent, type KeyboardEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  type FormEvent,
+  type KeyboardEvent,
+} from 'react'
 import {
   Background,
   BackgroundVariant,
   Controls,
   ReactFlow,
+  type Edge,
   type OnNodesChange,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
@@ -14,7 +22,7 @@ import {
 import { useAppDispatch, useAppSelector } from './app/hooks'
 import {
   setPrompt,
-  setRootPosition,
+  setNodePosition,
   submitPrompt,
 } from './features/workspace/workspaceSlice'
 import './App.css'
@@ -33,9 +41,17 @@ function SendIcon() {
 
 function Sidebar() {
   const dispatch = useAppDispatch()
-  const { history, prompt, root } = useAppSelector((state) => state.workspace)
-  const inputDisabled = root !== null
+  const { followUpActive, history, pendingSelection, prompt, root } =
+    useAppSelector((state) => state.workspace)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const inputDisabled = root !== null && !followUpActive
   const submitDisabled = inputDisabled || !prompt.trim()
+
+  useEffect(() => {
+    if (followUpActive) {
+      textareaRef.current?.focus()
+    }
+  }, [followUpActive])
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -69,14 +85,26 @@ function Sidebar() {
       </div>
 
       <form className="prompt" onSubmit={handleSubmit}>
+        {followUpActive && pendingSelection ? (
+          <div className="prompt__context">
+            {pendingSelection.startYear}-{pendingSelection.endYear}
+          </div>
+        ) : null}
         <div className="prompt__field">
           <textarea
+            ref={textareaRef}
             id="analysis-prompt"
             aria-label="Enter prompt"
             value={prompt}
             onChange={(event) => dispatch(setPrompt(event.target.value))}
             onKeyDown={handleKeyDown}
-            placeholder={inputDisabled ? 'Root analysis created.' : 'Enter prompt:'}
+            placeholder={
+              followUpActive
+                ? 'Enter follow-up:'
+                : inputDisabled
+                  ? 'Select years.'
+                  : 'Enter prompt:'
+            }
             rows={3}
             disabled={inputDisabled}
           />
@@ -95,30 +123,43 @@ function Sidebar() {
 
 function AnalysisCanvas() {
   const dispatch = useAppDispatch()
-  const root = useAppSelector((state) => state.workspace.root)
+  const { children, root } = useAppSelector((state) => state.workspace)
   const nodes = useMemo<AnalysisFlowNode[]>(
+    () => {
+      if (!root) {
+        return []
+      }
+
+      return [root, ...children].map((artifact) => ({
+        id: artifact.id,
+        type: 'analysis',
+        position: artifact.position,
+        data: { artifact },
+      }))
+    },
+    [children, root],
+  )
+  const edges = useMemo<Edge[]>(
     () =>
       root
-        ? [
-            {
-              id: root.id,
-              type: 'analysis',
-              position: root.position,
-              data: { artifact: root },
-            },
-          ]
+        ? children.map((child) => ({
+            id: `${root.id}-${child.id}`,
+            source: root.id,
+            target: child.id,
+            type: 'smoothstep',
+          }))
         : [],
-    [root],
+    [children, root],
   )
 
   const handleNodesChange = useCallback<OnNodesChange<AnalysisFlowNode>>(
     (changes) => {
-      const positionChange = changes
-        .getByType('position')
-        .find((change) => change.position)
-
-      if (positionChange?.type === 'position' && positionChange.position) {
-        dispatch(setRootPosition(positionChange.position))
+      for (const change of changes.getByType('position')) {
+        if (change.type === 'position' && change.position) {
+          dispatch(
+            setNodePosition({ nodeId: change.id, position: change.position }),
+          )
+        }
       }
     },
     [dispatch],
@@ -128,7 +169,7 @@ function AnalysisCanvas() {
     <main className="canvas" aria-label="Analysis canvas">
       <ReactFlow<AnalysisFlowNode>
         nodes={nodes}
-        edges={[]}
+        edges={edges}
         nodeTypes={nodeTypes}
         onNodesChange={handleNodesChange}
         minZoom={0.35}

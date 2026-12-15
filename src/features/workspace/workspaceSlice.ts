@@ -1,14 +1,24 @@
 import { createSlice, type PayloadAction } from '@reduxjs/toolkit'
 import {
+  createDemoChild,
   createDemoRoot,
   DEMO_PROMPT,
   isSupportedDemoPrompt,
 } from './demoAnalysis'
-import type { AnalysisArtifact, HistoryEntry, Position } from './types'
+import type {
+  AnalysisArtifact,
+  HistoryEntry,
+  Position,
+  YearSelection,
+} from './types'
 
 interface WorkspaceState {
   prompt: string
   root: AnalysisArtifact | null
+  children: AnalysisArtifact[]
+  currentSelection: YearSelection | null
+  pendingSelection: YearSelection | null
+  followUpActive: boolean
   history: HistoryEntry[]
   nextHistoryId: number
 }
@@ -16,6 +26,10 @@ interface WorkspaceState {
 const initialState: WorkspaceState = {
   prompt: '',
   root: null,
+  children: [],
+  currentSelection: null,
+  pendingSelection: null,
+  followUpActive: false,
   history: [],
   nextHistoryId: 1,
 }
@@ -49,17 +63,38 @@ const workspaceSlice = createSlice({
 
       addHistory(state, 'question', submittedPrompt)
 
-      if (state.root) {
-        addHistory(state, 'error', 'This session already has a Root analysis.')
-        state.prompt = ''
-        return
-      }
-
       if (!isSupportedDemoPrompt(submittedPrompt)) {
         addHistory(
           state,
           'error',
-          `Unsupported demo question. Try: “${DEMO_PROMPT}”`,
+          `Unsupported demo question. Try: "${DEMO_PROMPT}"`,
+        )
+        return
+      }
+
+      if (state.root) {
+        if (!state.followUpActive || !state.pendingSelection) {
+          addHistory(state, 'error', 'Select years and choose Ask Question.')
+          state.prompt = ''
+          return
+        }
+
+        const selection = { ...state.pendingSelection }
+        const child = createDemoChild(
+          state.root,
+          submittedPrompt,
+          selection,
+          state.children.length,
+        )
+
+        state.children.push(child)
+        state.prompt = ''
+        state.followUpActive = false
+        state.pendingSelection = null
+        addHistory(
+          state,
+          'success',
+          `Created ${child.id} for ${selection.startYear}-${selection.endYear}.`,
         )
         return
       }
@@ -68,14 +103,43 @@ const workspaceSlice = createSlice({
       state.prompt = ''
       addHistory(state, 'success', 'Created BM1 from demo fixture data.')
     },
-    setRootPosition(state, action: PayloadAction<Position>) {
-      if (state.root) {
-        state.root.position = action.payload
+    setNodePosition(
+      state,
+      action: PayloadAction<{ nodeId: string; position: Position }>,
+    ) {
+      const { nodeId, position } = action.payload
+
+      if (state.root?.id === nodeId) {
+        state.root.position = position
+        return
       }
+
+      const child = state.children.find((artifact) => artifact.id === nodeId)
+
+      if (child) {
+        child.position = position
+      }
+    },
+    setCurrentSelection(state, action: PayloadAction<YearSelection | null>) {
+      state.currentSelection = action.payload
+    },
+    beginFollowUp(state) {
+      if (!state.root || !state.currentSelection) {
+        return
+      }
+
+      state.pendingSelection = { ...state.currentSelection }
+      state.followUpActive = true
+      state.prompt = ''
     },
   },
 })
 
-export const { setPrompt, setRootPosition, submitPrompt } =
-  workspaceSlice.actions
+export const {
+  beginFollowUp,
+  setCurrentSelection,
+  setNodePosition,
+  setPrompt,
+  submitPrompt,
+} = workspaceSlice.actions
 export default workspaceSlice.reducer

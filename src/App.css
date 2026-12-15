@@ -76,6 +76,13 @@
   background: rgba(255, 255, 255, 0.72);
 }
 
+.prompt__context {
+  margin: 0 2px 8px;
+  color: #687069;
+  font-size: 12px;
+  font-weight: 650;
+}
+
 .prompt__field {
   position: relative;
 }
@@ -251,6 +258,49 @@
   line-height: 1.5;
 }
 
+.selection-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #e3e6e3;
+}
+
+.selection-actions > span {
+  color: #59635c;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.selection-actions > div {
+  display: flex;
+  gap: 7px;
+}
+
+.selection-actions button {
+  padding: 7px 10px;
+  border: 1px solid #315c48;
+  border-radius: 7px;
+  color: #fff;
+  background: #315c48;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.selection-actions button:not(:disabled):hover {
+  background: #244a38;
+}
+
+.selection-actions button:disabled {
+  cursor: not-allowed;
+  border-color: #d8dcd8;
+  color: #9ba19c;
+  background: #f1f3f0;
+}
+
 .vega-chart {
   width: 100%;
   min-height: 250px;
@@ -269,6 +319,18 @@
   place-items: center;
   color: #8b3e36;
   font-size: 13px;
+}
+
+.canvas .react-flow__edge-path {
+  stroke: #7c9285;
+  stroke-width: 1.7;
+}
+
+.canvas .react-flow__handle {
+  width: 9px;
+  height: 9px;
+  border: 2px solid #fff;
+  background: #51725f;
 }
 
 .react-flow__node-analysis.selected .analysis-node {
