@@ -8,6 +8,7 @@ import {
 import type {
   AnalysisArtifact,
   HistoryEntry,
+  PointerPosition,
   Position,
   YearSelection,
 } from './types'
@@ -17,6 +18,7 @@ interface WorkspaceState {
   root: AnalysisArtifact | null
   children: AnalysisArtifact[]
   currentSelection: YearSelection | null
+  selectionAnchor: PointerPosition | null
   pendingSelection: YearSelection | null
   followUpActive: boolean
   history: HistoryEntry[]
@@ -28,6 +30,7 @@ const initialState: WorkspaceState = {
   root: null,
   children: [],
   currentSelection: null,
+  selectionAnchor: null,
   pendingSelection: null,
   followUpActive: false,
   history: [],
@@ -69,6 +72,7 @@ const workspaceSlice = createSlice({
           'error',
           `Unsupported demo question. Try: "${DEMO_PROMPT}"`,
         )
+        state.prompt = ''
         return
       }
 
@@ -85,7 +89,6 @@ const workspaceSlice = createSlice({
           submittedPrompt,
           selection,
           state.children.length,
-          state.children,
         )
 
         state.children.push(child)
@@ -122,7 +125,50 @@ const workspaceSlice = createSlice({
       }
     },
     setCurrentSelection(state, action: PayloadAction<YearSelection | null>) {
+      const nextSelection = action.payload
+      const selectionChanged =
+        state.pendingSelection !== null &&
+        (nextSelection === null ||
+          nextSelection.startYear !== state.pendingSelection.startYear ||
+          nextSelection.endYear !== state.pendingSelection.endYear)
+
+      if (state.followUpActive && selectionChanged) {
+        state.followUpActive = false
+        state.pendingSelection = null
+        state.prompt = ''
+      }
+
+      if (nextSelection === null || selectionChanged) {
+        state.selectionAnchor = null
+      }
+
       state.currentSelection = action.payload
+    },
+    completeSelection(
+      state,
+      action: PayloadAction<{
+        selection: YearSelection | null
+        anchor: PointerPosition
+      }>,
+    ) {
+      const { anchor, selection } = action.payload
+      const selectionChanged =
+        state.pendingSelection !== null &&
+        (selection === null ||
+          selection.startYear !== state.pendingSelection.startYear ||
+          selection.endYear !== state.pendingSelection.endYear)
+
+      if (state.followUpActive && selectionChanged) {
+        state.followUpActive = false
+        state.pendingSelection = null
+        state.prompt = ''
+      }
+
+      state.currentSelection = selection
+      state.selectionAnchor = selection ? anchor : null
+    },
+    clearSelectionAnchor(state) {
+      state.selectionAnchor = null
     },
     beginFollowUp(state) {
       if (!state.root || !state.currentSelection) {
@@ -130,6 +176,7 @@ const workspaceSlice = createSlice({
       }
 
       state.pendingSelection = { ...state.currentSelection }
+      state.selectionAnchor = null
       state.followUpActive = true
       state.prompt = ''
     },
@@ -138,6 +185,8 @@ const workspaceSlice = createSlice({
 
 export const {
   beginFollowUp,
+  clearSelectionAnchor,
+  completeSelection,
   setCurrentSelection,
   setNodePosition,
   setPrompt,

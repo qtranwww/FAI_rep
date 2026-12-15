@@ -1,18 +1,28 @@
-import { Handle, Position as FlowPosition, type Node, type NodeProps } from '@xyflow/react'
+import {
+  Handle,
+  NodeToolbar,
+  Position as FlowPosition,
+  type Node,
+  type NodeProps,
+} from '@xyflow/react'
 import {
   useCallback,
   type FormEvent,
   type KeyboardEvent,
 } from 'react'
+import { createPortal } from 'react-dom'
 import { useAppDispatch, useAppSelector } from '../app/hooks'
 import {
   beginFollowUp,
+  clearSelectionAnchor,
+  completeSelection,
   setCurrentSelection,
   setPrompt,
   submitPrompt,
 } from '../features/workspace/workspaceSlice'
 import type {
   AnalysisArtifact,
+  PointerPosition,
   YearSelection,
 } from '../features/workspace/types'
 import { VegaLineChart } from './VegaLineChart'
@@ -29,15 +39,23 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   const currentSelection = useAppSelector(
     (state) => state.workspace.currentSelection,
   )
-  const { followUpActive, pendingSelection, prompt } = useAppSelector(
-    (state) => state.workspace,
-  )
+  const { followUpActive, pendingSelection, prompt, selectionAnchor } =
+    useAppSelector((state) => state.workspace)
   const handleSelectionChange = useCallback(
     (selection: YearSelection | null) => {
       dispatch(setCurrentSelection(selection))
     },
     [dispatch],
   )
+  const handleSelectionComplete = useCallback(
+    (selection: YearSelection | null, anchor: PointerPosition) => {
+      dispatch(completeSelection({ selection, anchor }))
+    },
+    [dispatch],
+  )
+  const handleSelectionStart = useCallback(() => {
+    dispatch(clearSelectionAnchor())
+  }, [dispatch])
   const submitDisabled = !prompt.trim()
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -59,7 +77,8 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   }
 
   return (
-    <article className="analysis-node">
+    <>
+      <article className="analysis-node">
       {artifact.kind === 'child' ? (
         <>
           <Handle id="target-top" type="target" position={FlowPosition.Top} />
@@ -94,24 +113,45 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
             onSelectionChange={
               artifact.kind === 'root' ? handleSelectionChange : undefined
             }
+            onSelectionStart={
+              artifact.kind === 'root' ? handleSelectionStart : undefined
+            }
+            onSelectionComplete={
+              artifact.kind === 'root' ? handleSelectionComplete : undefined
+            }
           />
         </div>
-        {artifact.kind === 'root' && currentSelection ? (
-          <div className="selection-actions nodrag nowheel nopan">
-            <span>
-              {currentSelection.startYear}-{currentSelection.endYear}
-            </span>
-            <div>
-              <button type="button" onClick={() => dispatch(beginFollowUp())}>
-                Ask Question
-              </button>
-              <button type="button" disabled>
-                Filtering
-              </button>
-            </div>
-          </div>
+      </div>
+        {artifact.kind === 'root' ? (
+          <>
+            <Handle id="source-top" type="source" position={FlowPosition.Top} />
+            <Handle
+              id="source-right"
+              type="source"
+              position={FlowPosition.Right}
+            />
+            <Handle
+              id="source-bottom"
+              type="source"
+              position={FlowPosition.Bottom}
+            />
+            <Handle
+              id="source-left"
+              type="source"
+              position={FlowPosition.Left}
+            />
+          </>
         ) : null}
-        {artifact.kind === 'root' && followUpActive && pendingSelection ? (
+      </article>
+      <NodeToolbar
+        className="question-toolbar"
+        isVisible={
+          artifact.kind === 'root' && followUpActive && pendingSelection !== null
+        }
+        position={FlowPosition.Bottom}
+        offset={18}
+      >
+        {artifact.kind === 'root' && pendingSelection ? (
           <form
             className="inline-question nodrag nowheel nopan"
             onSubmit={handleSubmit}
@@ -133,27 +173,32 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
             </button>
           </form>
         ) : null}
-      </div>
-      {artifact.kind === 'root' ? (
-        <>
-          <Handle id="source-top" type="source" position={FlowPosition.Top} />
-          <Handle
-            id="source-right"
-            type="source"
-            position={FlowPosition.Right}
-          />
-          <Handle
-            id="source-bottom"
-            type="source"
-            position={FlowPosition.Bottom}
-          />
-          <Handle
-            id="source-left"
-            type="source"
-            position={FlowPosition.Left}
-          />
-        </>
-      ) : null}
-    </article>
+      </NodeToolbar>
+      {artifact.kind === 'root' && currentSelection && selectionAnchor
+        ? createPortal(
+            <div
+              className="floating-actions"
+              style={{
+                left: Math.max(
+                  8,
+                  Math.min(selectionAnchor.x + 12, window.innerWidth - 210),
+                ),
+                top: Math.max(
+                  8,
+                  Math.min(selectionAnchor.y + 12, window.innerHeight - 52),
+                ),
+              }}
+            >
+              <button type="button" onClick={() => dispatch(beginFollowUp())}>
+                Ask Question
+              </button>
+              <button type="button" disabled>
+                Filtering
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
   )
 }

@@ -39,9 +39,8 @@ export function createDemoChild(
   prompt: string,
   selection: YearSelection,
   childIndex: number,
-  existingChildren: AnalysisArtifact[],
 ): AnalysisArtifact {
-  const position = findOpenPosition(root, existingChildren, selection)
+  const position = getChildPosition(root.position, childIndex)
 
   return {
     id: `BM${childIndex + 2}`,
@@ -62,38 +61,20 @@ export function createDemoChild(
   }
 }
 
-function overlaps(first: Position, second: Position) {
-  return Math.abs(first.x - second.x) < 560 && Math.abs(first.y - second.y) < 440
-}
+function getChildPosition(root: Position, childIndex: number): Position {
+  const direction = childIndex % 4
+  const ring = Math.floor(childIndex / 4) + 1
+  const horizontalDistance = 570 * ring
+  const verticalDistance = 440 * ring
 
-function findOpenPosition(
-  root: AnalysisArtifact,
-  children: AnalysisArtifact[],
-  selection: YearSelection,
-): Position {
-  const angles = [0, 60, 90, 120, 180, 240, 270, 300, 30, 150, 210, 330]
-  const offset =
-    (selection.startYear * 31 + selection.endYear * 17 + children.length * 7) %
-    angles.length
-  const occupied = [root, ...children].map((artifact) => artifact.position)
-
-  for (const radius of [650, 780, 910]) {
-    for (let index = 0; index < angles.length; index += 1) {
-      const angle = angles[(index + offset) % angles.length]
-      const radians = (angle * Math.PI) / 180
-      const candidate = {
-        x: Math.max(40, Math.round(root.position.x + Math.cos(radians) * radius)),
-        y: Math.max(40, Math.round(root.position.y + Math.sin(radians) * radius)),
-      }
-
-      if (!occupied.some((position) => overlaps(candidate, position))) {
-        return candidate
-      }
-    }
-  }
-
-  return {
-    x: root.position.x + 650,
-    y: root.position.y + children.length * 480,
+  switch (direction) {
+    case 0:
+      return { x: root.x + horizontalDistance, y: root.y }
+    case 1:
+      return { x: root.x, y: root.y + verticalDistance }
+    case 2:
+      return { x: root.x - horizontalDistance, y: root.y }
+    default:
+      return { x: root.x, y: root.y - verticalDistance }
   }
 }

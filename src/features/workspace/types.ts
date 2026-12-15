@@ -13,6 +13,11 @@ export interface YearSelection {
   endYear: number
 }
 
+export interface PointerPosition {
+  x: number
+  y: number
+}
+
 export interface AnalysisArtifact {
   id: string
   kind: 'root' | 'child'

@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
   type FormEvent,
   type KeyboardEvent,
@@ -11,6 +12,8 @@ import {
   ReactFlow,
   type Edge,
   type OnNodesChange,
+  useNodesInitialized,
+  useReactFlow,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
 import {
@@ -27,6 +30,25 @@ import './App.css'
 
 const nodeTypes = {
   analysis: AnalysisNode,
+}
+
+function FitGraph({ nodeCount }: { nodeCount: number }) {
+  const nodesInitialized = useNodesInitialized()
+  const { fitView } = useReactFlow()
+
+  useEffect(() => {
+    if (!nodesInitialized || nodeCount === 0) {
+      return
+    }
+
+    const frame = window.requestAnimationFrame(() => {
+      void fitView({ padding: 0.12, duration: 250, maxZoom: 1 })
+    })
+
+    return () => window.cancelAnimationFrame(frame)
+  }, [fitView, nodeCount, nodesInitialized])
+
+  return null
 }
 
 function SendIcon() {
@@ -101,7 +123,9 @@ function Sidebar() {
 
 function AnalysisCanvas() {
   const dispatch = useAppDispatch()
-  const { children, root } = useAppSelector((state) => state.workspace)
+  const { children, followUpActive, root } = useAppSelector(
+    (state) => state.workspace,
+  )
   const nodes = useMemo<AnalysisFlowNode[]>(
     () => {
       if (!root) {
@@ -113,9 +137,10 @@ function AnalysisCanvas() {
         type: 'analysis',
         position: artifact.position,
         data: { artifact },
+        zIndex: artifact.kind === 'root' && followUpActive ? 1000 : 0,
       }))
     },
-    [children, root],
+    [children, followUpActive, root],
   )
   const edges = useMemo<Edge[]>(
     () =>
@@ -178,6 +203,7 @@ function AnalysisCanvas() {
         zoomOnDoubleClick={false}
         proOptions={{ hideAttribution: true }}
       >
+        <FitGraph nodeCount={nodes.length} />
         <Background
           variant={BackgroundVariant.Dots}
           gap={20}

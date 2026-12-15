@@ -3,6 +3,7 @@ import embed, { type Result } from 'vega-embed'
 import type { TopLevelSpec } from 'vega-lite'
 import type {
   PublicationDatum,
+  PointerPosition,
   YearSelection,
 } from '../features/workspace/types'
 
@@ -10,6 +11,11 @@ interface VegaLineChartProps {
   data: PublicationDatum[]
   selectionEnabled?: boolean
   onSelectionChange?: (selection: YearSelection | null) => void
+  onSelectionStart?: () => void
+  onSelectionComplete?: (
+    selection: YearSelection | null,
+    anchor: PointerPosition,
+  ) => void
 }
 
 function selectionFromSignal(
@@ -53,6 +59,8 @@ export function VegaLineChart({
   data,
   selectionEnabled = false,
   onSelectionChange,
+  onSelectionStart,
+  onSelectionComplete,
 }: VegaLineChartProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState(false)
@@ -66,8 +74,26 @@ export function VegaLineChart({
 
     let result: Result | undefined
     let disposed = false
+    let selecting = false
+    let latestSelection: YearSelection | null = null
     const selectionListener = (_name: string, value: unknown) => {
-      onSelectionChange?.(selectionFromSignal(value, data))
+      latestSelection = selectionFromSignal(value, data)
+      onSelectionChange?.(latestSelection)
+    }
+    const handlePointerDown = () => {
+      selecting = true
+      onSelectionStart?.()
+    }
+    const handlePointerUp = (event: PointerEvent) => {
+      if (!selecting) {
+        return
+      }
+
+      selecting = false
+      onSelectionComplete?.(latestSelection, {
+        x: event.clientX,
+        y: event.clientY,
+      })
     }
 
     const spec: TopLevelSpec = {
@@ -140,6 +166,8 @@ export function VegaLineChart({
     }
 
     setError(false)
+    container.addEventListener('pointerdown', handlePointerDown)
+    window.addEventListener('pointerup', handlePointerUp)
 
     void embed(container, spec, {
       actions: false,
@@ -167,6 +195,8 @@ export function VegaLineChart({
 
     return () => {
       disposed = true
+      container.removeEventListener('pointerdown', handlePointerDown)
+      window.removeEventListener('pointerup', handlePointerUp)
 
       if (result && selectionEnabled) {
         result.view.removeSignalListener('yearBrush', selectionListener)
@@ -174,7 +204,13 @@ export function VegaLineChart({
 
       result?.finalize()
     }
-  }, [data, onSelectionChange, selectionEnabled])
+  }, [
+    data,
+    onSelectionChange,
+    onSelectionComplete,
+    onSelectionStart,
+    selectionEnabled,
+  ])
 
   if (error) {
     return <p className="chart-error">The demo chart could not be rendered.</p>
