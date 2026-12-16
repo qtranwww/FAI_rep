@@ -1,13 +1,48 @@
 import unittest
 
+from backend.prepare_analysis_data import is_fsu_affiliated
 from backend.prompt_adapter import adapt_root_prompt
 from backend.query_builder import (
+    ChildAnalysisPlan,
     PublicationCountPlan,
+    build_child_analysis_query,
     build_publication_count_query,
 )
 
 
 class QueryBuilderTest(unittest.TestCase):
+    def test_fsu_affiliation_accepts_direct_and_child_institutions(self) -> None:
+        self.assertTrue(
+            is_fsu_affiliated(
+                {
+                    "institutions": [
+                        {"id": "https://openalex.org/I103163165", "lineage": []}
+                    ]
+                }
+            )
+        )
+        self.assertTrue(
+            is_fsu_affiliated(
+                {
+                    "institutions": [
+                        {
+                            "id": "https://openalex.org/I123",
+                            "lineage": ["I103163165"],
+                        }
+                    ]
+                }
+            )
+        )
+        self.assertFalse(
+            is_fsu_affiliated(
+                {
+                    "institutions": [
+                        {"id": "https://openalex.org/I456", "lineage": []}
+                    ]
+                }
+            )
+        )
+
     def test_query_uses_distinct_work_ids_and_bound_parameters(self) -> None:
         sql, parameters = build_publication_count_query(PublicationCountPlan())
 
@@ -27,6 +62,44 @@ class QueryBuilderTest(unittest.TestCase):
     def test_prompt_adapter_rejects_other_intents(self) -> None:
         with self.assertRaises(ValueError):
             adapt_root_prompt("forecast publications")
+
+    def test_author_tool_is_restricted_to_root_and_counts_distinct_works(self) -> None:
+        sql, parameters = build_child_analysis_query(
+            ChildAnalysisPlan(
+                tool_id="author_productivity",
+                root_artifact_id="root-id",
+                from_year=2020,
+                to_year=2022,
+            )
+        )
+
+        self.assertIn("artifact_mark_membership scope", sql)
+        self.assertIn("COUNT(DISTINCT scope.work_id)", sql)
+        self.assertIn("JOIN work_authors", sql)
+        self.assertIn("relation.is_fsu_affiliated = TRUE", sql)
+        self.assertIn("work.publication_year BETWEEN %s AND %s", sql)
+        self.assertEqual(parameters, ["root-id", 2020, 2022])
+
+    def test_field_tool_uses_primary_field_relationship(self) -> None:
+        sql, parameters = build_child_analysis_query(
+            ChildAnalysisPlan(
+                tool_id="research_fields",
+                root_artifact_id="root-id",
+            )
+        )
+
+        self.assertIn("JOIN work_primary_fields", sql)
+        self.assertIn("JOIN research_fields", sql)
+        self.assertEqual(parameters, ["root-id"])
+
+    def test_unknown_tool_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            build_child_analysis_query(
+                ChildAnalysisPlan(
+                    tool_id="raw_sql",
+                    root_artifact_id="root-id",
+                )
+            )
 
 
 if __name__ == "__main__":

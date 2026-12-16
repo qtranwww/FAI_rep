@@ -242,7 +242,7 @@
   font-weight: 700;
 }
 
-.fixture-label {
+.source-label {
   padding: 4px 7px;
   border: 1px solid #d9c794;
   border-radius: 999px;
@@ -250,6 +250,57 @@
   background: #fff9e8;
   font-size: 10px;
   font-weight: 650;
+}
+
+.tool-test {
+  margin: 0 14px 10px;
+  padding: 12px;
+  border: 1px solid #d6dbd7;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.tool-test__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #3f4942;
+  font-size: 12px;
+}
+
+.tool-test__header label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #687069;
+  font-size: 11px;
+}
+
+.tool-test__actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+  margin-top: 10px;
+}
+
+.tool-test__actions button {
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid #315c48;
+  border-radius: 7px;
+  color: #fff;
+  background: #315c48;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.tool-test__actions button:disabled {
+  cursor: not-allowed;
+  border-color: #d8dcd8;
+  color: #9ba19c;
+  background: #f1f3f0;
 }
 
 .analysis-node__body {
@@ -268,6 +319,56 @@
   color: #687069;
   font-size: 13px;
   line-height: 1.5;
+}
+
+.analysis-details {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid #e4e7e4;
+  color: #59615b;
+  font-size: 11px;
+}
+
+.analysis-details summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.analysis-details dl {
+  display: grid;
+  gap: 4px;
+  margin: 10px 0;
+}
+
+.analysis-details dl div {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+}
+
+.analysis-details dt {
+  font-weight: 650;
+}
+
+.analysis-details dd {
+  margin: 0;
+}
+
+.analysis-details > span {
+  display: block;
+  margin: 8px 0 3px;
+  font-weight: 650;
+}
+
+.analysis-details code {
+  display: block;
+  max-height: 92px;
+  padding: 7px;
+  overflow: auto;
+  border-radius: 5px;
+  background: #f3f5f2;
+  color: #374039;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .floating-actions {

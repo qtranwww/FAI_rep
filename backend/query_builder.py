@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Any, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -34,3 +34,65 @@ def build_publication_count_query(
         ORDER BY publication_year
     """
     return sql, [plan.from_year, plan.to_year]
+
+
+@dataclass(frozen=True)
+class ChildAnalysisPlan:
+    tool_id: str
+    root_artifact_id: str
+    from_year: Optional[int] = None
+    to_year: Optional[int] = None
+    limit: int = 10
+
+
+def build_child_analysis_query(
+    plan: ChildAnalysisPlan,
+) -> Tuple[str, List[Any]]:
+    if plan.tool_id not in {"author_productivity", "research_fields"}:
+        raise ValueError("Unsupported analysis tool")
+    if (plan.from_year is None) != (plan.to_year is None):
+        raise ValueError("Both selection bounds are required")
+    if (
+        plan.from_year is not None
+        and plan.to_year is not None
+        and plan.from_year > plan.to_year
+    ):
+        raise ValueError("Invalid selection range")
+    if plan.limit not in {5, 10, 20}:
+        raise ValueError("Unsupported result limit")
+
+    if plan.tool_id == "author_productivity":
+        relationship = "JOIN work_authors relation ON relation.work_id = scope.work_id"
+        entity_join = "JOIN authors entity ON entity.openalex_id = relation.author_id"
+        relationship_filter = "AND relation.is_fsu_affiliated = TRUE"
+    else:
+        relationship = (
+            "JOIN work_primary_fields relation ON relation.work_id = scope.work_id"
+        )
+        entity_join = (
+            "JOIN research_fields entity ON entity.openalex_id = relation.field_id"
+        )
+        relationship_filter = ""
+
+    parameters: List[Any] = [plan.root_artifact_id]
+    selection_sql = ""
+    if plan.from_year is not None and plan.to_year is not None:
+        selection_sql = "AND work.publication_year BETWEEN %s AND %s"
+        parameters.extend([plan.from_year, plan.to_year])
+
+    sql = f"""
+        SELECT entity.openalex_id AS category_key,
+               entity.display_name AS label,
+               COUNT(DISTINCT scope.work_id) AS value
+        FROM artifact_mark_membership scope
+        JOIN works work ON work.openalex_id = scope.work_id
+        {relationship}
+        {entity_join}
+        WHERE scope.artifact_id = %s
+          {selection_sql}
+          {relationship_filter}
+        GROUP BY entity.openalex_id, entity.display_name
+        ORDER BY value DESC, label ASC
+        LIMIT {plan.limit}
+    """
+    return sql, parameters

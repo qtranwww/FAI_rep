@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useState,
   type FormEvent,
   type KeyboardEvent,
 } from 'react'
@@ -23,6 +24,7 @@ import {
 import { useAppDispatch, useAppSelector } from './app/hooks'
 import {
   createRootAnalysis,
+  runAnalysisTool,
   setPrompt,
   setNodePosition,
 } from './features/workspace/workspaceSlice'
@@ -61,9 +63,10 @@ function SendIcon() {
 
 function Sidebar() {
   const dispatch = useAppDispatch()
-  const { history, prompt, root, rootStatus } = useAppSelector(
+  const { currentSelection, history, prompt, root, rootStatus, toolStatus } = useAppSelector(
     (state) => state.workspace,
   )
+  const [useSelection, setUseSelection] = useState(false)
   const inputDisabled = root !== null || rootStatus === 'loading'
   const submitDisabled = inputDisabled || !prompt.trim()
 
@@ -85,6 +88,17 @@ function Sidebar() {
     }
   }
 
+  function runTool(toolId: 'author_productivity' | 'research_fields') {
+    if (!root || toolStatus === 'loading') return
+    void dispatch(
+      runAnalysisTool({
+        rootArtifactId: root.serverArtifactId,
+        toolId,
+        selection: useSelection ? currentSelection : null,
+      }),
+    )
+  }
+
   return (
     <aside className="sidebar" aria-label="Chat sidebar">
       <div className="history" aria-label="Chat history" aria-live="polite">
@@ -98,6 +112,33 @@ function Sidebar() {
         ))}
       </div>
 
+      {root ? (
+        <section className="tool-test" aria-label="Tool Test">
+          <div className="tool-test__header">
+            <strong>Tool Test</strong>
+            <label>
+              <input
+                type="checkbox"
+                checked={useSelection}
+                disabled={!currentSelection}
+                onChange={(event) => setUseSelection(event.target.checked)}
+              />
+              {currentSelection
+                ? `Use ${currentSelection.startYear}-${currentSelection.endYear}`
+                : 'Full Root'}
+            </label>
+          </div>
+          <div className="tool-test__actions">
+            <button type="button" disabled={toolStatus === 'loading'} onClick={() => runTool('author_productivity')}>
+              FSU authors
+            </button>
+            <button type="button" disabled={toolStatus === 'loading'} onClick={() => runTool('research_fields')}>
+              Research fields
+            </button>
+          </div>
+        </section>
+      ) : null}
+
       <form className="prompt" onSubmit={handleSubmit}>
         <div className="prompt__field">
           <textarea
@@ -110,7 +151,7 @@ function Sidebar() {
               rootStatus === 'loading'
                 ? 'Loading...'
                 : inputDisabled
-                  ? 'Select years.'
+                  ? 'Root created.'
                   : 'Enter prompt:'
             }
             rows={3}
@@ -131,7 +172,7 @@ function Sidebar() {
 
 function AnalysisCanvas() {
   const dispatch = useAppDispatch()
-  const { children, followUpActive, root } = useAppSelector(
+  const { children, root } = useAppSelector(
     (state) => state.workspace,
   )
   const nodes = useMemo<AnalysisFlowNode[]>(
@@ -145,10 +186,10 @@ function AnalysisCanvas() {
         type: 'analysis',
         position: artifact.position,
         data: { artifact },
-        zIndex: artifact.kind === 'root' && followUpActive ? 1000 : 0,
+        zIndex: 0,
       }))
     },
-    [children, followUpActive, root],
+    [children, root],
   )
   const edges = useMemo<Edge[]>(
     () =>

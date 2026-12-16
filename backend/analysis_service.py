@@ -1,13 +1,59 @@
-from typing import Any, Dict, List
+import json
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
 from .db import connect, read_database_config
 from .prompt_adapter import adapt_root_prompt
-from .query_builder import build_publication_count_query
+from .query_builder import (
+    ChildAnalysisPlan,
+    build_child_analysis_query,
+    build_publication_count_query,
+)
+
+
+TOOL_METADATA = {
+    "author_productivity": {
+        "title": "Most productive FSU authors",
+        "description": (
+            "Top authors with an FSU affiliation on the publication, "
+            "ranked by distinct works in scope."
+        ),
+        "dimension": "author",
+    },
+    "research_fields": {
+        "title": "Leading research fields",
+        "description": "Top primary research fields by distinct publications in scope.",
+        "dimension": "research_field",
+    },
+}
+
+
+def compact_sql(sql: str) -> str:
+    return " ".join(sql.split())
 
 
 def create_root_analysis(prompt: str) -> Dict[str, Any]:
     plan = adapt_root_prompt(prompt)
     sql, parameters = build_publication_count_query(plan)
+    artifact_id = str(uuid4())
+    root_plan = {
+        "source": plan.source,
+        "dimension": plan.dimension,
+        "metric": plan.metric,
+        "chartType": "line",
+        "fixedPredicates": [
+            {
+                "field": "publication_year",
+                "operator": "between",
+                "value": {
+                    "startYear": plan.from_year,
+                    "endYear": plan.to_year,
+                },
+            }
+        ],
+        "linkedDimension": None,
+    }
 
     with connect(read_database_config()) as connection:
         cursor = connection.cursor(dictionary=True)
@@ -25,10 +71,41 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             """
         )
         provenance = cursor.fetchone()
+        if provenance is None:
+            cursor.close()
+            raise RuntimeError("No completed OpenAlex snapshot is available")
+
+        cursor.execute(
+            """
+            INSERT INTO analysis_artifacts
+                (id, node_id, kind, parent_id, tool_id, plan_json, created_at)
+            VALUES (%s, 'BM1', 'root', NULL, NULL, %s, %s)
+            """,
+            [artifact_id, json.dumps(root_plan), datetime.now()],
+        )
+        cursor.execute(
+            """
+            INSERT INTO artifact_mark_membership (artifact_id, mark_key, work_id)
+            SELECT %s, CAST(publication_year AS CHAR), openalex_id
+            FROM works
+            WHERE publication_year BETWEEN %s AND %s
+            """,
+            [artifact_id, plan.from_year, plan.to_year],
+        )
+        cursor.execute(
+            """
+            SELECT COUNT(DISTINCT work_id) AS work_count
+            FROM artifact_mark_membership
+            WHERE artifact_id = %s
+            """,
+            [artifact_id],
+        )
+        root_scope_count = int(cursor.fetchone()["work_count"])
+        connection.commit()
         cursor.close()
 
-    if provenance is None:
-        raise RuntimeError("No completed OpenAlex snapshot is available")
+    if root_scope_count == 0:
+        raise RuntimeError("The Root analysis has no work membership")
 
     counts = {int(row["year"]): int(row["publication_count"]) for row in rows}
     data: List[Dict[str, int]] = [
@@ -38,26 +115,19 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
     completed_at = provenance["completed_at"]
 
     return {
+        "artifactId": artifact_id,
         "title": "FSU publications by year",
         "description": "Distinct works in the local OpenAlex snapshot.",
-        "sourceLabel": "OpenAlex snapshot",
+        "sourceLabel": "OpenAlex / MySQL",
         "data": data,
-        "plan": {
-            "source": plan.source,
-            "dimension": plan.dimension,
-            "metric": plan.metric,
-            "chartType": "line",
-            "fixedPredicates": [
-                {
-                    "field": "publication_year",
-                    "operator": "between",
-                    "value": {
-                        "startYear": plan.from_year,
-                        "endYear": plan.to_year,
-                    },
-                }
-            ],
-            "linkedDimension": None,
+        "plan": root_plan,
+        "diagnostics": {
+            "validation": "passed",
+            "rootScopeCount": root_scope_count,
+            "effectiveScopeCount": root_scope_count,
+            "sql": compact_sql(sql),
+            "parameters": parameters,
+            "modelCalls": 0,
         },
         "provenance": {
             "provider": provenance["provider"],
@@ -65,10 +135,208 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             "institutionRor": provenance["institution_ror"],
             "fromYear": provenance["requested_from_year"],
             "toYear": provenance["requested_to_year"],
-            "completedAt": (
-                completed_at.isoformat() if completed_at else None
-            ),
+            "completedAt": completed_at.isoformat() if completed_at else None,
             "importedWorkCount": provenance["imported_work_count"],
             "sourceFilter": provenance["source_filter"],
+        },
+    }
+
+
+def create_child_analysis(
+    root_artifact_id: str,
+    tool_id: str,
+    selection: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    metadata = TOOL_METADATA.get(tool_id)
+    if metadata is None:
+        raise ValueError("Unsupported analysis tool")
+
+    from_year: Optional[int] = None
+    to_year: Optional[int] = None
+    if selection is not None:
+        if not isinstance(selection, dict):
+            raise ValueError("Selection must be an object or null")
+        from_year = selection.get("startYear")
+        to_year = selection.get("endYear")
+        if not isinstance(from_year, int) or not isinstance(to_year, int):
+            raise ValueError("Selection requires integer year bounds")
+
+    plan = ChildAnalysisPlan(
+        tool_id=tool_id,
+        root_artifact_id=root_artifact_id,
+        from_year=from_year,
+        to_year=to_year,
+    )
+    sql, parameters = build_child_analysis_query(plan)
+
+    with connect(read_database_config()) as connection:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT id, kind, plan_json FROM analysis_artifacts WHERE id = %s",
+            [root_artifact_id],
+        )
+        root = cursor.fetchone()
+        if root is None:
+            cursor.close()
+            raise ValueError("Root artifact does not exist")
+        if root["kind"] != "root":
+            cursor.close()
+            raise ValueError("Children can only be created from a Root artifact")
+
+        root_plan = root["plan_json"]
+        if isinstance(root_plan, str):
+            root_plan = json.loads(root_plan)
+        root_bounds = root_plan["fixedPredicates"][0]["value"]
+        if from_year is not None and to_year is not None:
+            if (
+                from_year < int(root_bounds["startYear"])
+                or to_year > int(root_bounds["endYear"])
+            ):
+                cursor.close()
+                raise ValueError("Selection is outside the Root Scope")
+
+        prepared_relation = (
+            "work_authors"
+            if tool_id == "author_productivity"
+            else "work_primary_fields"
+        )
+        cursor.execute(f"SELECT COUNT(*) AS count FROM {prepared_relation}")
+        if int(cursor.fetchone()["count"]) == 0:
+            cursor.close()
+            raise RuntimeError(
+                "Analysis data is not prepared. Run: "
+                "python -m backend.prepare_analysis_data"
+            )
+
+        cursor.execute(sql, parameters)
+        rows = cursor.fetchall()
+        cursor.execute(
+            """
+            SELECT COUNT(DISTINCT scope.work_id) AS work_count
+            FROM artifact_mark_membership scope
+            JOIN works work ON work.openalex_id = scope.work_id
+            WHERE scope.artifact_id = %s
+              AND (%s IS NULL OR work.publication_year BETWEEN %s AND %s)
+            """,
+            [root_artifact_id, from_year, from_year, to_year],
+        )
+        effective_scope_count = int(cursor.fetchone()["work_count"])
+        cursor.execute(
+            """
+            SELECT COUNT(DISTINCT work_id) AS work_count
+            FROM artifact_mark_membership
+            WHERE artifact_id = %s
+            """,
+            [root_artifact_id],
+        )
+        root_scope_count = int(cursor.fetchone()["work_count"])
+        cursor.execute(
+            "SELECT COUNT(*) AS child_count FROM analysis_artifacts WHERE parent_id = %s",
+            [root_artifact_id],
+        )
+        node_id = f"BM{int(cursor.fetchone()['child_count']) + 2}"
+        child_id = str(uuid4())
+        child_plan = {
+            "source": "root_scope",
+            "toolId": tool_id,
+            "dimension": metadata["dimension"],
+            "metric": "distinct_work_count",
+            "chartType": "bar",
+            "fixedPredicates": [],
+            "linkedDimension": "publication_year",
+            "linkedSelection": selection,
+            "sort": "value_desc",
+            "limit": plan.limit,
+            "fieldConvention": (
+                "single_primary_field" if tool_id == "research_fields" else None
+            ),
+            "populationConvention": (
+                "fsu_affiliation_on_each_work"
+                if tool_id == "author_productivity"
+                else "works_with_a_primary_field"
+            ),
+        }
+        cursor.execute(
+            """
+            INSERT INTO analysis_artifacts
+                (id, node_id, kind, parent_id, tool_id, plan_json, created_at)
+            VALUES (%s, %s, 'child', %s, %s, %s, %s)
+            """,
+            [
+                child_id,
+                node_id,
+                root_artifact_id,
+                tool_id,
+                json.dumps(child_plan),
+                datetime.now(),
+            ],
+        )
+        category_keys = [str(row["category_key"]) for row in rows]
+        if category_keys:
+            placeholders = ", ".join(["%s"] * len(category_keys))
+            relation_table = (
+                "work_authors"
+                if tool_id == "author_productivity"
+                else "work_primary_fields"
+            )
+            relation_key = (
+                "author_id" if tool_id == "author_productivity" else "field_id"
+            )
+            lineage_parameters: List[Any] = [child_id, root_artifact_id]
+            lineage_selection = ""
+            lineage_relationship = (
+                "AND relation.is_fsu_affiliated = TRUE"
+                if tool_id == "author_productivity"
+                else ""
+            )
+            if from_year is not None and to_year is not None:
+                lineage_selection = "AND work.publication_year BETWEEN %s AND %s"
+                lineage_parameters.extend([from_year, to_year])
+            lineage_parameters.extend(category_keys)
+            cursor.execute(
+                f"""
+                INSERT IGNORE INTO artifact_mark_membership
+                    (artifact_id, mark_key, work_id)
+                SELECT %s, relation.{relation_key}, scope.work_id
+                FROM artifact_mark_membership scope
+                JOIN works work ON work.openalex_id = scope.work_id
+                JOIN {relation_table} relation ON relation.work_id = scope.work_id
+                WHERE scope.artifact_id = %s
+                  {lineage_selection}
+                  {lineage_relationship}
+                  AND relation.{relation_key} IN ({placeholders})
+                """,
+                lineage_parameters,
+            )
+        connection.commit()
+        cursor.close()
+
+    scope_label = (
+        f"{from_year}-{to_year}" if from_year is not None else "full Root Scope"
+    )
+    return {
+        "artifactId": child_id,
+        "nodeId": node_id,
+        "parentArtifactId": root_artifact_id,
+        "title": metadata["title"],
+        "description": f"{metadata['description']} Scope: {scope_label}.",
+        "sourceLabel": "Deterministic MySQL tool",
+        "data": [
+            {
+                "key": str(row["category_key"]),
+                "label": row["label"],
+                "value": int(row["value"]),
+            }
+            for row in rows
+        ],
+        "plan": child_plan,
+        "linkedSelection": selection,
+        "diagnostics": {
+            "validation": "passed",
+            "rootScopeCount": root_scope_count,
+            "effectiveScopeCount": effective_scope_count,
+            "sql": compact_sql(sql),
+            "parameters": parameters,
+            "modelCalls": 0,
         },
     }

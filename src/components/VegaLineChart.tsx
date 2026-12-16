@@ -186,7 +186,7 @@ export function VegaLineChart({
         }
       })
       .catch((caughtError: unknown) => {
-        console.error('Failed to render the demo chart.', caughtError)
+        console.error('Failed to render the line chart.', caughtError)
 
         if (!disposed) {
           setError(true)
@@ -213,7 +213,7 @@ export function VegaLineChart({
   ])
 
   if (error) {
-    return <p className="chart-error">The demo chart could not be rendered.</p>
+    return <p className="chart-error">The chart could not be rendered.</p>
   }
 
   return <div ref={containerRef} className="vega-chart" />

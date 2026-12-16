@@ -3,14 +3,10 @@ import {
   createSlice,
   type PayloadAction,
 } from '@reduxjs/toolkit'
-import {
-  createDemoChild,
-  DEMO_PROMPT,
-  isSupportedDemoPrompt,
-  recomputeDemoChild,
-} from './demoAnalysis'
 import type {
   AnalysisArtifact,
+  AnalysisToolId,
+  ChildAnalysisResponse,
   EffectiveParameters,
   HistoryEntry,
   PointerPosition,
@@ -33,11 +29,40 @@ export const createRootAnalysis = createAsyncThunk<
     const body = (await response.json()) as RootAnalysisResponse & {
       message?: string
     }
-
     if (!response.ok) {
       return rejectWithValue(body.message ?? 'Root analysis failed.')
     }
+    return body
+  } catch {
+    return rejectWithValue(
+      'Cannot reach the Flask API. Start the backend and try again.',
+    )
+  }
+})
 
+interface ToolRequest {
+  rootArtifactId: string
+  toolId: AnalysisToolId
+  selection: YearSelection | null
+}
+
+export const runAnalysisTool = createAsyncThunk<
+  ChildAnalysisResponse,
+  ToolRequest,
+  { rejectValue: string }
+>('workspace/runAnalysisTool', async (request, { rejectWithValue }) => {
+  try {
+    const response = await fetch('/api/analyses/tools', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    })
+    const body = (await response.json()) as ChildAnalysisResponse & {
+      message?: string
+    }
+    if (!response.ok) {
+      return rejectWithValue(body.message ?? 'Analysis tool failed.')
+    }
     return body
   } catch {
     return rejectWithValue(
@@ -54,11 +79,10 @@ interface WorkspaceState {
   lastAppliedFilter: YearSelection | null
   effectiveParameters: Record<string, EffectiveParameters>
   selectionAnchor: PointerPosition | null
-  pendingSelection: YearSelection | null
-  followUpActive: boolean
   history: HistoryEntry[]
   nextHistoryId: number
   rootStatus: 'idle' | 'loading'
+  toolStatus: 'idle' | 'loading'
 }
 
 const initialState: WorkspaceState = {
@@ -69,11 +93,10 @@ const initialState: WorkspaceState = {
   lastAppliedFilter: null,
   effectiveParameters: {},
   selectionAnchor: null,
-  pendingSelection: null,
-  followUpActive: false,
   history: [],
   nextHistoryId: 1,
   rootStatus: 'idle',
+  toolStatus: 'idle',
 }
 
 function addHistory(
@@ -81,12 +104,19 @@ function addHistory(
   type: HistoryEntry['type'],
   message: string,
 ) {
-  state.history.push({
-    id: state.nextHistoryId,
-    type,
-    message,
-  })
+  state.history.push({ id: state.nextHistoryId, type, message })
   state.nextHistoryId += 1
+}
+
+function getChildPosition(root: Position, childIndex: number): Position {
+  const direction = childIndex % 4
+  const ring = Math.floor(childIndex / 4) + 1
+  const horizontalDistance = 570 * ring
+  const verticalDistance = 440 * ring
+  if (direction === 0) return { x: root.x + horizontalDistance, y: root.y }
+  if (direction === 1) return { x: root.x, y: root.y + verticalDistance }
+  if (direction === 2) return { x: root.x - horizontalDistance, y: root.y }
+  return { x: root.x, y: root.y - verticalDistance }
 }
 
 const workspaceSlice = createSlice({
@@ -96,94 +126,21 @@ const workspaceSlice = createSlice({
     setPrompt(state, action: PayloadAction<string>) {
       state.prompt = action.payload
     },
-    submitPrompt(state) {
-      const submittedPrompt = state.prompt.trim()
-
-      if (!submittedPrompt) {
-        return
-      }
-
-      addHistory(state, 'question', submittedPrompt)
-
-      if (!isSupportedDemoPrompt(submittedPrompt)) {
-        addHistory(
-          state,
-          'error',
-          `Unsupported demo question. Try: "${DEMO_PROMPT}"`,
-        )
-        state.prompt = ''
-        return
-      }
-
-      if (!state.root) {
-        addHistory(state, 'error', 'Create the Root analysis first.')
-        state.prompt = ''
-        return
-      }
-
-      if (!state.followUpActive || !state.pendingSelection) {
-        addHistory(state, 'error', 'Select years and choose Ask Question.')
-        state.prompt = ''
-        return
-      }
-
-      const selection = { ...state.pendingSelection }
-      const child = createDemoChild(
-        state.root,
-        submittedPrompt,
-        selection,
-        state.children.length,
-      )
-
-      state.children.push(child)
-      state.effectiveParameters[child.id] = {
-        linkedSelection: { ...selection },
-      }
-      state.prompt = ''
-      state.followUpActive = false
-      state.pendingSelection = null
-      addHistory(
-        state,
-        'success',
-        `Created ${child.id} for ${selection.startYear}-${selection.endYear}.`,
-      )
-    },
     setNodePosition(
       state,
       action: PayloadAction<{ nodeId: string; position: Position }>,
     ) {
       const { nodeId, position } = action.payload
-
       if (state.root?.id === nodeId) {
         state.root.position = position
         return
       }
-
       const child = state.children.find((artifact) => artifact.id === nodeId)
-
-      if (child) {
-        child.position = position
-      }
+      if (child) child.position = position
     },
     setCurrentSelection(state, action: PayloadAction<YearSelection | null>) {
-      const nextSelection = action.payload
-      const selectionChanged =
-        state.pendingSelection !== null &&
-        (nextSelection === null ||
-          nextSelection.startYear !== state.pendingSelection.startYear ||
-          nextSelection.endYear !== state.pendingSelection.endYear)
-
-      if (state.followUpActive && selectionChanged) {
-        state.followUpActive = false
-        state.pendingSelection = null
-        state.prompt = ''
-      }
-
-      if (nextSelection === null || selectionChanged) {
-        state.selectionAnchor = null
-      }
-
       state.currentSelection = action.payload
+      if (action.payload === null) state.selectionAnchor = null
     },
     completeSelection(
       state,
@@ -192,76 +149,19 @@ const workspaceSlice = createSlice({
         anchor: PointerPosition
       }>,
     ) {
-      const { anchor, selection } = action.payload
-      const selectionChanged =
-        state.pendingSelection !== null &&
-        (selection === null ||
-          selection.startYear !== state.pendingSelection.startYear ||
-          selection.endYear !== state.pendingSelection.endYear)
-
-      if (state.followUpActive && selectionChanged) {
-        state.followUpActive = false
-        state.pendingSelection = null
-        state.prompt = ''
-      }
-
-      state.currentSelection = selection
-      state.selectionAnchor = selection ? anchor : null
+      state.currentSelection = action.payload.selection
+      state.selectionAnchor = action.payload.selection
+        ? action.payload.anchor
+        : null
     },
     clearSelectionAnchor(state) {
       state.selectionAnchor = null
-    },
-    applyFiltering(state) {
-      if (!state.root || !state.currentSelection) {
-        return
-      }
-
-      const selection = { ...state.currentSelection }
-      state.selectionAnchor = null
-
-      if (state.children.length === 0) {
-        addHistory(state, 'error', 'No child analyses to filter.')
-        return
-      }
-
-      const childIds = state.children.map((child) => child.id)
-      state.children = state.children.map((child) => {
-        const updatedChild = recomputeDemoChild(
-          state.root as AnalysisArtifact,
-          child,
-          selection,
-        )
-
-        state.effectiveParameters[child.id] = {
-          linkedSelection: { ...selection },
-        }
-
-        return updatedChild
-      })
-      state.lastAppliedFilter = { ...selection }
-      addHistory(
-        state,
-        'success',
-        `Filtered ${childIds.join(', ')} to ${selection.startYear}-${selection.endYear}.`,
-      )
-    },
-    beginFollowUp(state) {
-      if (!state.root || !state.currentSelection) {
-        return
-      }
-
-      state.pendingSelection = { ...state.currentSelection }
-      state.selectionAnchor = null
-      state.followUpActive = true
-      state.prompt = ''
     },
   },
   extraReducers: (builder) => {
     builder
       .addCase(createRootAnalysis.pending, (state, action) => {
-        if (state.root || state.rootStatus === 'loading') {
-          return
-        }
+        if (state.root || state.rootStatus === 'loading') return
         state.rootStatus = 'loading'
         state.prompt = ''
         addHistory(state, 'question', action.meta.arg.trim())
@@ -273,6 +173,7 @@ const workspaceSlice = createSlice({
         }
         state.root = {
           id: 'BM1',
+          serverArtifactId: action.payload.artifactId,
           kind: 'root',
           parentId: null,
           title: action.payload.title,
@@ -280,33 +181,71 @@ const workspaceSlice = createSlice({
           sourceLabel: action.payload.sourceLabel,
           prompt: action.meta.arg.trim(),
           plan: action.payload.plan,
+          diagnostics: action.payload.diagnostics,
           position: { x: 120, y: 80 },
           linkedSelection: null,
           data: action.payload.data,
           provenance: action.payload.provenance,
         }
         state.rootStatus = 'idle'
-        addHistory(state, 'success', 'Created BM1 from the OpenAlex snapshot.')
+        addHistory(state, 'success', 'Created BM1 with materialized Root Scope.')
       })
       .addCase(createRootAnalysis.rejected, (state, action) => {
         state.rootStatus = 'idle'
-        addHistory(
-          state,
-          'error',
-          action.payload ?? 'Root analysis failed.',
-        )
+        addHistory(state, 'error', action.payload ?? 'Root analysis failed.')
+      })
+      .addCase(runAnalysisTool.pending, (state, action) => {
+        if (state.toolStatus === 'loading') return
+        state.toolStatus = 'loading'
+        state.selectionAnchor = null
+        const label =
+          action.meta.arg.toolId === 'author_productivity'
+            ? 'Authors'
+            : 'Research fields'
+        const scope = action.meta.arg.selection
+          ? `${action.meta.arg.selection.startYear}-${action.meta.arg.selection.endYear}`
+          : 'full Root Scope'
+        addHistory(state, 'question', `Tool Test: ${label} / ${scope}`)
+      })
+      .addCase(runAnalysisTool.fulfilled, (state, action) => {
+        if (!state.root) {
+          state.toolStatus = 'idle'
+          return
+        }
+        const child: AnalysisArtifact = {
+          id: action.payload.nodeId,
+          serverArtifactId: action.payload.artifactId,
+          kind: 'child',
+          parentId: state.root.id,
+          title: action.payload.title,
+          description: action.payload.description,
+          sourceLabel: action.payload.sourceLabel,
+          prompt: `Tool: ${action.payload.plan.toolId}`,
+          plan: action.payload.plan,
+          diagnostics: action.payload.diagnostics,
+          position: getChildPosition(state.root.position, state.children.length),
+          linkedSelection: action.payload.linkedSelection,
+          data: action.payload.data,
+        }
+        state.children.push(child)
+        state.effectiveParameters[child.id] = {
+          linkedSelection: child.linkedSelection,
+        }
+        state.toolStatus = 'idle'
+        addHistory(state, 'success', `Created ${child.id}; validation passed.`)
+      })
+      .addCase(runAnalysisTool.rejected, (state, action) => {
+        state.toolStatus = 'idle'
+        addHistory(state, 'error', action.payload ?? 'Analysis tool failed.')
       })
   },
 })
 
 export const {
-  applyFiltering,
-  beginFollowUp,
   clearSelectionAnchor,
   completeSelection,
   setCurrentSelection,
   setNodePosition,
   setPrompt,
-  submitPrompt,
 } = workspaceSlice.actions
 export default workspaceSlice.reducer
