@@ -104,6 +104,29 @@ export interface ChildAnalysisResponse {
   diagnostics: AnalysisDiagnostics
 }
 
+export interface FilteredChildResponse {
+  artifactId: string
+  nodeId: string
+  title: string
+  description: string
+  sourceLabel: string
+  data: CategoryDatum[]
+  plan: AnalysisPlan
+  linkedSelection: YearSelection
+  diagnostics: AnalysisDiagnostics
+}
+
+export interface FilterAnalysisResponse {
+  selection: YearSelection
+  children: FilteredChildResponse[]
+  diagnostics: {
+    childCount: number
+    analysisQueryCount: number
+    elapsedMs: number
+    modelCalls: number
+  }
+}
+
 export interface HistoryEntry {
   id: number
   type: 'question' | 'success' | 'error'

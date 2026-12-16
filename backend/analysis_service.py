@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from time import perf_counter
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -31,6 +32,97 @@ TOOL_METADATA = {
 
 def compact_sql(sql: str) -> str:
     return " ".join(sql.split())
+
+
+def selection_bounds(
+    selection: Optional[Dict[str, Any]],
+    *,
+    required: bool = False,
+) -> tuple[Optional[int], Optional[int]]:
+    if selection is None:
+        if required:
+            raise ValueError("A year selection is required")
+        return None, None
+    if not isinstance(selection, dict):
+        raise ValueError("Selection must be an object")
+    from_year = selection.get("startYear")
+    to_year = selection.get("endYear")
+    if not isinstance(from_year, int) or not isinstance(to_year, int):
+        raise ValueError("Selection requires integer year bounds")
+    if from_year > to_year:
+        raise ValueError("Invalid selection range")
+    return from_year, to_year
+
+
+def validate_root_selection(
+    root_plan: Dict[str, Any],
+    from_year: Optional[int],
+    to_year: Optional[int],
+) -> None:
+    if from_year is None or to_year is None:
+        return
+    root_bounds = root_plan["fixedPredicates"][0]["value"]
+    if (
+        from_year < int(root_bounds["startYear"])
+        or to_year > int(root_bounds["endYear"])
+    ):
+        raise ValueError("Selection is outside the Root Scope")
+
+
+def replace_linked_selection(
+    stored_plan: Dict[str, Any],
+    selection: Dict[str, int],
+) -> Dict[str, Any]:
+    return {**stored_plan, "linkedSelection": {**selection}}
+
+
+def replace_child_lineage(
+    cursor: Any,
+    child_id: str,
+    root_artifact_id: str,
+    tool_id: str,
+    from_year: Optional[int],
+    to_year: Optional[int],
+    category_keys: List[str],
+) -> None:
+    cursor.execute(
+        "DELETE FROM artifact_mark_membership WHERE artifact_id = %s",
+        [child_id],
+    )
+    if not category_keys:
+        return
+
+    placeholders = ", ".join(["%s"] * len(category_keys))
+    relation_table = (
+        "work_authors" if tool_id == "author_productivity" else "work_primary_fields"
+    )
+    relation_key = "author_id" if tool_id == "author_productivity" else "field_id"
+    lineage_parameters: List[Any] = [child_id, root_artifact_id]
+    lineage_selection = ""
+    lineage_relationship = (
+        "AND relation.is_fsu_affiliated = TRUE"
+        if tool_id == "author_productivity"
+        else ""
+    )
+    if from_year is not None and to_year is not None:
+        lineage_selection = "AND work.publication_year BETWEEN %s AND %s"
+        lineage_parameters.extend([from_year, to_year])
+    lineage_parameters.extend(category_keys)
+    cursor.execute(
+        f"""
+        INSERT IGNORE INTO artifact_mark_membership
+            (artifact_id, mark_key, work_id)
+        SELECT %s, relation.{relation_key}, scope.work_id
+        FROM artifact_mark_membership scope
+        JOIN works work ON work.openalex_id = scope.work_id
+        JOIN {relation_table} relation ON relation.work_id = scope.work_id
+        WHERE scope.artifact_id = %s
+          {lineage_selection}
+          {lineage_relationship}
+          AND relation.{relation_key} IN ({placeholders})
+        """,
+        lineage_parameters,
+    )
 
 
 def create_root_analysis(prompt: str) -> Dict[str, Any]:
@@ -151,15 +243,7 @@ def create_child_analysis(
     if metadata is None:
         raise ValueError("Unsupported analysis tool")
 
-    from_year: Optional[int] = None
-    to_year: Optional[int] = None
-    if selection is not None:
-        if not isinstance(selection, dict):
-            raise ValueError("Selection must be an object or null")
-        from_year = selection.get("startYear")
-        to_year = selection.get("endYear")
-        if not isinstance(from_year, int) or not isinstance(to_year, int):
-            raise ValueError("Selection requires integer year bounds")
+    from_year, to_year = selection_bounds(selection)
 
     plan = ChildAnalysisPlan(
         tool_id=tool_id,
@@ -186,14 +270,7 @@ def create_child_analysis(
         root_plan = root["plan_json"]
         if isinstance(root_plan, str):
             root_plan = json.loads(root_plan)
-        root_bounds = root_plan["fixedPredicates"][0]["value"]
-        if from_year is not None and to_year is not None:
-            if (
-                from_year < int(root_bounds["startYear"])
-                or to_year > int(root_bounds["endYear"])
-            ):
-                cursor.close()
-                raise ValueError("Selection is outside the Root Scope")
+        validate_root_selection(root_plan, from_year, to_year)
 
         prepared_relation = (
             "work_authors"
@@ -272,42 +349,15 @@ def create_child_analysis(
             ],
         )
         category_keys = [str(row["category_key"]) for row in rows]
-        if category_keys:
-            placeholders = ", ".join(["%s"] * len(category_keys))
-            relation_table = (
-                "work_authors"
-                if tool_id == "author_productivity"
-                else "work_primary_fields"
-            )
-            relation_key = (
-                "author_id" if tool_id == "author_productivity" else "field_id"
-            )
-            lineage_parameters: List[Any] = [child_id, root_artifact_id]
-            lineage_selection = ""
-            lineage_relationship = (
-                "AND relation.is_fsu_affiliated = TRUE"
-                if tool_id == "author_productivity"
-                else ""
-            )
-            if from_year is not None and to_year is not None:
-                lineage_selection = "AND work.publication_year BETWEEN %s AND %s"
-                lineage_parameters.extend([from_year, to_year])
-            lineage_parameters.extend(category_keys)
-            cursor.execute(
-                f"""
-                INSERT IGNORE INTO artifact_mark_membership
-                    (artifact_id, mark_key, work_id)
-                SELECT %s, relation.{relation_key}, scope.work_id
-                FROM artifact_mark_membership scope
-                JOIN works work ON work.openalex_id = scope.work_id
-                JOIN {relation_table} relation ON relation.work_id = scope.work_id
-                WHERE scope.artifact_id = %s
-                  {lineage_selection}
-                  {lineage_relationship}
-                  AND relation.{relation_key} IN ({placeholders})
-                """,
-                lineage_parameters,
-            )
+        replace_child_lineage(
+            cursor,
+            child_id,
+            root_artifact_id,
+            tool_id,
+            from_year,
+            to_year,
+            category_keys,
+        )
         connection.commit()
         cursor.close()
 
@@ -337,6 +387,150 @@ def create_child_analysis(
             "effectiveScopeCount": effective_scope_count,
             "sql": compact_sql(sql),
             "parameters": parameters,
+            "modelCalls": 0,
+        },
+    }
+
+
+def filter_child_analyses(
+    root_artifact_id: str,
+    selection: Dict[str, Any],
+) -> Dict[str, Any]:
+    from_year, to_year = selection_bounds(selection, required=True)
+    started_at = perf_counter()
+
+    with connect(read_database_config()) as connection:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT id, kind, plan_json FROM analysis_artifacts WHERE id = %s",
+            [root_artifact_id],
+        )
+        root = cursor.fetchone()
+        if root is None:
+            cursor.close()
+            raise ValueError("Root artifact does not exist")
+        if root["kind"] != "root":
+            cursor.close()
+            raise ValueError("Filtering requires a Root artifact")
+
+        root_plan = root["plan_json"]
+        if isinstance(root_plan, str):
+            root_plan = json.loads(root_plan)
+        validate_root_selection(root_plan, from_year, to_year)
+
+        cursor.execute(
+            """
+            SELECT id, node_id, tool_id, plan_json
+            FROM analysis_artifacts
+            WHERE parent_id = %s AND kind = 'child'
+            ORDER BY created_at, id
+            """,
+            [root_artifact_id],
+        )
+        children = cursor.fetchall()
+        if not children:
+            cursor.close()
+            raise ValueError("No child analyses are available to filter")
+
+        cursor.execute(
+            """
+            SELECT COUNT(DISTINCT work_id) AS work_count
+            FROM artifact_mark_membership
+            WHERE artifact_id = %s
+            """,
+            [root_artifact_id],
+        )
+        root_scope_count = int(cursor.fetchone()["work_count"])
+        cursor.execute(
+            """
+            SELECT COUNT(DISTINCT scope.work_id) AS work_count
+            FROM artifact_mark_membership scope
+            JOIN works work ON work.openalex_id = scope.work_id
+            WHERE scope.artifact_id = %s
+              AND work.publication_year BETWEEN %s AND %s
+            """,
+            [root_artifact_id, from_year, to_year],
+        )
+        effective_scope_count = int(cursor.fetchone()["work_count"])
+
+        updates: List[Dict[str, Any]] = []
+        for child in children:
+            tool_id = child["tool_id"]
+            metadata = TOOL_METADATA.get(tool_id)
+            if metadata is None:
+                cursor.close()
+                raise ValueError(f"Unsupported stored tool: {tool_id}")
+
+            stored_plan = child["plan_json"]
+            if isinstance(stored_plan, str):
+                stored_plan = json.loads(stored_plan)
+            limit = int(stored_plan.get("limit", 10))
+            query_plan = ChildAnalysisPlan(
+                tool_id=tool_id,
+                root_artifact_id=root_artifact_id,
+                from_year=from_year,
+                to_year=to_year,
+                limit=limit,
+            )
+            sql, parameters = build_child_analysis_query(query_plan)
+            cursor.execute(sql, parameters)
+            rows = cursor.fetchall()
+
+            updated_plan = replace_linked_selection(stored_plan, selection)
+            cursor.execute(
+                "UPDATE analysis_artifacts SET plan_json = %s WHERE id = %s",
+                [json.dumps(updated_plan), child["id"]],
+            )
+            replace_child_lineage(
+                cursor,
+                child["id"],
+                root_artifact_id,
+                tool_id,
+                from_year,
+                to_year,
+                [str(row["category_key"]) for row in rows],
+            )
+            updates.append(
+                {
+                    "artifactId": child["id"],
+                    "nodeId": child["node_id"],
+                    "title": metadata["title"],
+                    "description": (
+                        f"{metadata['description']} "
+                        f"Scope: {from_year}-{to_year}."
+                    ),
+                    "sourceLabel": "Deterministic MySQL tool",
+                    "data": [
+                        {
+                            "key": str(row["category_key"]),
+                            "label": row["label"],
+                            "value": int(row["value"]),
+                        }
+                        for row in rows
+                    ],
+                    "plan": updated_plan,
+                    "linkedSelection": selection,
+                    "diagnostics": {
+                        "validation": "passed",
+                        "rootScopeCount": root_scope_count,
+                        "effectiveScopeCount": effective_scope_count,
+                        "sql": compact_sql(sql),
+                        "parameters": parameters,
+                        "modelCalls": 0,
+                    },
+                }
+            )
+
+        connection.commit()
+        cursor.close()
+
+    return {
+        "selection": selection,
+        "children": updates,
+        "diagnostics": {
+            "childCount": len(updates),
+            "analysisQueryCount": len(updates),
+            "elapsedMs": round((perf_counter() - started_at) * 1000, 2),
             "modelCalls": 0,
         },
     }

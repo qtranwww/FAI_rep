@@ -8,6 +8,7 @@ import { useCallback } from 'react'
 import { createPortal } from 'react-dom'
 import { useAppDispatch, useAppSelector } from '../app/hooks'
 import {
+  applyFiltering,
   clearSelectionAnchor,
   completeSelection,
   runAnalysisTool,
@@ -29,9 +30,13 @@ export type AnalysisFlowNode = Node<AnalysisNodeData, 'analysis'>
 export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   const { artifact } = data
   const dispatch = useAppDispatch()
-  const { currentSelection, root, selectionAnchor, toolStatus } = useAppSelector(
-    (state) => state.workspace,
-  )
+  const {
+    currentSelection,
+    filterStatus,
+    root,
+    selectionAnchor,
+    toolStatus,
+  } = useAppSelector((state) => state.workspace)
   const handleSelectionChange = useCallback(
     (selection: YearSelection | null) => dispatch(setCurrentSelection(selection)),
     [dispatch],
@@ -47,11 +52,31 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   )
 
   function runSelectedTool(toolId: 'author_productivity' | 'research_fields') {
-    if (!root || !currentSelection || toolStatus === 'loading') return
+    if (
+      !root ||
+      !currentSelection ||
+      toolStatus === 'loading' ||
+      filterStatus === 'loading'
+    ) return
     void dispatch(
       runAnalysisTool({
         rootArtifactId: root.serverArtifactId,
         toolId,
+        selection: currentSelection,
+      }),
+    )
+  }
+
+  function filterChildren() {
+    if (
+      !root ||
+      !currentSelection ||
+      toolStatus === 'loading' ||
+      filterStatus === 'loading'
+    ) return
+    void dispatch(
+      applyFiltering({
+        rootArtifactId: root.serverArtifactId,
         selection: currentSelection,
       }),
     )
@@ -122,15 +147,18 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
             <div
               className="floating-actions"
               style={{
-                left: Math.max(8, Math.min(selectionAnchor.x + 12, window.innerWidth - 220)),
+                left: Math.max(8, Math.min(selectionAnchor.x + 12, window.innerWidth - 310)),
                 top: Math.max(8, Math.min(selectionAnchor.y + 12, window.innerHeight - 52)),
               }}
             >
-              <button type="button" disabled={toolStatus === 'loading'} onClick={() => runSelectedTool('author_productivity')}>
+              <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={() => runSelectedTool('author_productivity')}>
                 FSU authors
               </button>
-              <button type="button" disabled={toolStatus === 'loading'} onClick={() => runSelectedTool('research_fields')}>
+              <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={() => runSelectedTool('research_fields')}>
                 Fields
+              </button>
+              <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={filterChildren}>
+                Filtering
               </button>
             </div>,
             document.body,

@@ -8,6 +8,7 @@ import type {
   AnalysisToolId,
   ChildAnalysisResponse,
   EffectiveParameters,
+  FilterAnalysisResponse,
   HistoryEntry,
   PointerPosition,
   Position,
@@ -71,6 +72,36 @@ export const runAnalysisTool = createAsyncThunk<
   }
 })
 
+interface FilterRequest {
+  rootArtifactId: string
+  selection: YearSelection
+}
+
+export const applyFiltering = createAsyncThunk<
+  FilterAnalysisResponse,
+  FilterRequest,
+  { rejectValue: string }
+>('workspace/applyFiltering', async (request, { rejectWithValue }) => {
+  try {
+    const response = await fetch('/api/analyses/filter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    })
+    const body = (await response.json()) as FilterAnalysisResponse & {
+      message?: string
+    }
+    if (!response.ok) {
+      return rejectWithValue(body.message ?? 'Filtering failed.')
+    }
+    return body
+  } catch {
+    return rejectWithValue(
+      'Cannot reach the Flask API. Start the backend and try again.',
+    )
+  }
+})
+
 interface WorkspaceState {
   prompt: string
   root: AnalysisArtifact | null
@@ -83,6 +114,7 @@ interface WorkspaceState {
   nextHistoryId: number
   rootStatus: 'idle' | 'loading'
   toolStatus: 'idle' | 'loading'
+  filterStatus: 'idle' | 'loading'
 }
 
 const initialState: WorkspaceState = {
@@ -97,6 +129,7 @@ const initialState: WorkspaceState = {
   nextHistoryId: 1,
   rootStatus: 'idle',
   toolStatus: 'idle',
+  filterStatus: 'idle',
 }
 
 function addHistory(
@@ -237,6 +270,47 @@ const workspaceSlice = createSlice({
       .addCase(runAnalysisTool.rejected, (state, action) => {
         state.toolStatus = 'idle'
         addHistory(state, 'error', action.payload ?? 'Analysis tool failed.')
+      })
+      .addCase(applyFiltering.pending, (state, action) => {
+        if (state.filterStatus === 'loading') return
+        state.filterStatus = 'loading'
+        state.selectionAnchor = null
+        const { startYear, endYear } = action.meta.arg.selection
+        addHistory(state, 'question', `Filtering: ${startYear}-${endYear}`)
+      })
+      .addCase(applyFiltering.fulfilled, (state, action) => {
+        const updates = new Map(
+          action.payload.children.map((child) => [child.artifactId, child]),
+        )
+        state.children = state.children.map((child) => {
+          const update = updates.get(child.serverArtifactId)
+          if (!update) return child
+          state.effectiveParameters[child.id] = {
+            linkedSelection: { ...action.payload.selection },
+          }
+          return {
+            ...child,
+            title: update.title,
+            description: update.description,
+            sourceLabel: update.sourceLabel,
+            plan: update.plan,
+            diagnostics: update.diagnostics,
+            linkedSelection: { ...update.linkedSelection },
+            data: update.data,
+          }
+        })
+        state.lastAppliedFilter = { ...action.payload.selection }
+        state.filterStatus = 'idle'
+        const diagnostics = action.payload.diagnostics
+        addHistory(
+          state,
+          'success',
+          `Filtered ${diagnostics.childCount} child analyses in ${diagnostics.elapsedMs} ms; model calls: ${diagnostics.modelCalls}.`,
+        )
+      })
+      .addCase(applyFiltering.rejected, (state, action) => {
+        state.filterStatus = 'idle'
+        addHistory(state, 'error', action.payload ?? 'Filtering failed.')
       })
   },
 })

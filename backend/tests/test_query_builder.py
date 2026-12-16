@@ -1,5 +1,10 @@
 import unittest
 
+from backend.analysis_service import (
+    replace_linked_selection,
+    selection_bounds,
+    validate_root_selection,
+)
 from backend.prepare_analysis_data import is_fsu_affiliated
 from backend.prompt_adapter import adapt_root_prompt
 from backend.query_builder import (
@@ -11,6 +16,44 @@ from backend.query_builder import (
 
 
 class QueryBuilderTest(unittest.TestCase):
+    def test_filter_replaces_linked_selection_and_preserves_fixed_plan(self) -> None:
+        stored_plan = {
+            "toolId": "research_fields",
+            "fixedPredicates": [{"field": "work_type", "value": "article"}],
+            "linkedSelection": {"startYear": 2020, "endYear": 2021},
+            "limit": 10,
+        }
+
+        updated = replace_linked_selection(
+            stored_plan,
+            {"startYear": 2024, "endYear": 2025},
+        )
+
+        self.assertEqual(
+            updated["linkedSelection"],
+            {"startYear": 2024, "endYear": 2025},
+        )
+        self.assertEqual(updated["fixedPredicates"], stored_plan["fixedPredicates"])
+        self.assertEqual(updated["limit"], 10)
+
+    def test_filter_selection_must_be_valid_and_inside_root(self) -> None:
+        root_plan = {
+            "fixedPredicates": [
+                {
+                    "value": {"startYear": 2020, "endYear": 2025},
+                }
+            ]
+        }
+        self.assertEqual(
+            selection_bounds({"startYear": 2023, "endYear": 2024}, required=True),
+            (2023, 2024),
+        )
+        validate_root_selection(root_plan, 2023, 2024)
+        with self.assertRaises(ValueError):
+            selection_bounds({"startYear": 2025, "endYear": 2024}, required=True)
+        with self.assertRaises(ValueError):
+            validate_root_selection(root_plan, 2019, 2024)
+
     def test_fsu_affiliation_accepts_direct_and_child_institutions(self) -> None:
         self.assertTrue(
             is_fsu_affiliated(

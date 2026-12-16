@@ -63,7 +63,7 @@ function SendIcon() {
 
 function Sidebar() {
   const dispatch = useAppDispatch()
-  const { currentSelection, history, prompt, root, rootStatus, toolStatus } = useAppSelector(
+  const { currentSelection, filterStatus, history, prompt, root, rootStatus, toolStatus } = useAppSelector(
     (state) => state.workspace,
   )
   const [useSelection, setUseSelection] = useState(false)
@@ -89,7 +89,7 @@ function Sidebar() {
   }
 
   function runTool(toolId: 'author_productivity' | 'research_fields') {
-    if (!root || toolStatus === 'loading') return
+    if (!root || toolStatus === 'loading' || filterStatus === 'loading') return
     void dispatch(
       runAnalysisTool({
         rootArtifactId: root.serverArtifactId,
@@ -129,10 +129,10 @@ function Sidebar() {
             </label>
           </div>
           <div className="tool-test__actions">
-            <button type="button" disabled={toolStatus === 'loading'} onClick={() => runTool('author_productivity')}>
+            <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={() => runTool('author_productivity')}>
               FSU authors
             </button>
-            <button type="button" disabled={toolStatus === 'loading'} onClick={() => runTool('research_fields')}>
+            <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={() => runTool('research_fields')}>
               Research fields
             </button>
           </div>
