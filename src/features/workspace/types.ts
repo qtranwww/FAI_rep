@@ -24,10 +24,10 @@ export interface FixturePredicate {
   value: YearSelection
 }
 
-export interface FixtureAnalysisPlan {
-  source: 'demo_publications'
+export interface AnalysisPlan {
+  source: 'demo_publications' | 'works'
   dimension: 'publication_year'
-  metric: 'publication_count'
+  metric: 'publication_count' | 'distinct_work_count'
   chartType: 'line'
   fixedPredicates: FixturePredicate[]
   linkedDimension: 'publication_year' | null
@@ -45,10 +45,29 @@ export interface AnalysisArtifact {
   description: string
   sourceLabel: string
   prompt: string
-  plan: FixtureAnalysisPlan
+  plan: AnalysisPlan
   position: Position
   linkedSelection: YearSelection | null
   data: PublicationDatum[]
+  provenance?: {
+    provider: string
+    institutionId: string
+    institutionRor: string
+    fromYear: number
+    toYear: number
+    completedAt: string | null
+    importedWorkCount: number
+    sourceFilter: string
+  }
+}
+
+export interface RootAnalysisResponse {
+  title: string
+  description: string
+  sourceLabel: string
+  data: PublicationDatum[]
+  plan: AnalysisPlan
+  provenance: NonNullable<AnalysisArtifact['provenance']>
 }
 
 export interface HistoryEntry {

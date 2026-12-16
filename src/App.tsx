@@ -22,9 +22,9 @@ import {
 } from './components/AnalysisNode'
 import { useAppDispatch, useAppSelector } from './app/hooks'
 import {
+  createRootAnalysis,
   setPrompt,
   setNodePosition,
-  submitPrompt,
 } from './features/workspace/workspaceSlice'
 import './App.css'
 
@@ -61,15 +61,17 @@ function SendIcon() {
 
 function Sidebar() {
   const dispatch = useAppDispatch()
-  const { history, prompt, root } = useAppSelector((state) => state.workspace)
-  const inputDisabled = root !== null
+  const { history, prompt, root, rootStatus } = useAppSelector(
+    (state) => state.workspace,
+  )
+  const inputDisabled = root !== null || rootStatus === 'loading'
   const submitDisabled = inputDisabled || !prompt.trim()
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     if (!submitDisabled) {
-      dispatch(submitPrompt())
+      void dispatch(createRootAnalysis(prompt))
     }
   }
 
@@ -78,7 +80,7 @@ function Sidebar() {
       event.preventDefault()
 
       if (!submitDisabled) {
-        dispatch(submitPrompt())
+        void dispatch(createRootAnalysis(prompt))
       }
     }
   }
@@ -104,7 +106,13 @@ function Sidebar() {
             value={root ? '' : prompt}
             onChange={(event) => dispatch(setPrompt(event.target.value))}
             onKeyDown={handleKeyDown}
-            placeholder={inputDisabled ? 'Select years.' : 'Enter prompt:'}
+            placeholder={
+              rootStatus === 'loading'
+                ? 'Loading...'
+                : inputDisabled
+                  ? 'Select years.'
+                  : 'Enter prompt:'
+            }
             rows={3}
             disabled={inputDisabled}
           />

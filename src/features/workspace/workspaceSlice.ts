@@ -1,7 +1,10 @@
-import { createSlice, type PayloadAction } from '@reduxjs/toolkit'
+import {
+  createAsyncThunk,
+  createSlice,
+  type PayloadAction,
+} from '@reduxjs/toolkit'
 import {
   createDemoChild,
-  createDemoRoot,
   DEMO_PROMPT,
   isSupportedDemoPrompt,
   recomputeDemoChild,
@@ -12,8 +15,36 @@ import type {
   HistoryEntry,
   PointerPosition,
   Position,
+  RootAnalysisResponse,
   YearSelection,
 } from './types'
+
+export const createRootAnalysis = createAsyncThunk<
+  RootAnalysisResponse,
+  string,
+  { rejectValue: string }
+>('workspace/createRootAnalysis', async (prompt, { rejectWithValue }) => {
+  try {
+    const response = await fetch('/api/analyses/root', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    })
+    const body = (await response.json()) as RootAnalysisResponse & {
+      message?: string
+    }
+
+    if (!response.ok) {
+      return rejectWithValue(body.message ?? 'Root analysis failed.')
+    }
+
+    return body
+  } catch {
+    return rejectWithValue(
+      'Cannot reach the Flask API. Start the backend and try again.',
+    )
+  }
+})
 
 interface WorkspaceState {
   prompt: string
@@ -27,6 +58,7 @@ interface WorkspaceState {
   followUpActive: boolean
   history: HistoryEntry[]
   nextHistoryId: number
+  rootStatus: 'idle' | 'loading'
 }
 
 const initialState: WorkspaceState = {
@@ -41,6 +73,7 @@ const initialState: WorkspaceState = {
   followUpActive: false,
   history: [],
   nextHistoryId: 1,
+  rootStatus: 'idle',
 }
 
 function addHistory(
@@ -82,39 +115,38 @@ const workspaceSlice = createSlice({
         return
       }
 
-      if (state.root) {
-        if (!state.followUpActive || !state.pendingSelection) {
-          addHistory(state, 'error', 'Select years and choose Ask Question.')
-          state.prompt = ''
-          return
-        }
-
-        const selection = { ...state.pendingSelection }
-        const child = createDemoChild(
-          state.root,
-          submittedPrompt,
-          selection,
-          state.children.length,
-        )
-
-        state.children.push(child)
-        state.effectiveParameters[child.id] = {
-          linkedSelection: { ...selection },
-        }
+      if (!state.root) {
+        addHistory(state, 'error', 'Create the Root analysis first.')
         state.prompt = ''
-        state.followUpActive = false
-        state.pendingSelection = null
-        addHistory(
-          state,
-          'success',
-          `Created ${child.id} for ${selection.startYear}-${selection.endYear}.`,
-        )
         return
       }
 
-      state.root = createDemoRoot(submittedPrompt)
+      if (!state.followUpActive || !state.pendingSelection) {
+        addHistory(state, 'error', 'Select years and choose Ask Question.')
+        state.prompt = ''
+        return
+      }
+
+      const selection = { ...state.pendingSelection }
+      const child = createDemoChild(
+        state.root,
+        submittedPrompt,
+        selection,
+        state.children.length,
+      )
+
+      state.children.push(child)
+      state.effectiveParameters[child.id] = {
+        linkedSelection: { ...selection },
+      }
       state.prompt = ''
-      addHistory(state, 'success', 'Created BM1 from demo fixture data.')
+      state.followUpActive = false
+      state.pendingSelection = null
+      addHistory(
+        state,
+        'success',
+        `Created ${child.id} for ${selection.startYear}-${selection.endYear}.`,
+      )
     },
     setNodePosition(
       state,
@@ -223,6 +255,47 @@ const workspaceSlice = createSlice({
       state.followUpActive = true
       state.prompt = ''
     },
+  },
+  extraReducers: (builder) => {
+    builder
+      .addCase(createRootAnalysis.pending, (state, action) => {
+        if (state.root || state.rootStatus === 'loading') {
+          return
+        }
+        state.rootStatus = 'loading'
+        state.prompt = ''
+        addHistory(state, 'question', action.meta.arg.trim())
+      })
+      .addCase(createRootAnalysis.fulfilled, (state, action) => {
+        if (state.root) {
+          state.rootStatus = 'idle'
+          return
+        }
+        state.root = {
+          id: 'BM1',
+          kind: 'root',
+          parentId: null,
+          title: action.payload.title,
+          description: action.payload.description,
+          sourceLabel: action.payload.sourceLabel,
+          prompt: action.meta.arg.trim(),
+          plan: action.payload.plan,
+          position: { x: 120, y: 80 },
+          linkedSelection: null,
+          data: action.payload.data,
+          provenance: action.payload.provenance,
+        }
+        state.rootStatus = 'idle'
+        addHistory(state, 'success', 'Created BM1 from the OpenAlex snapshot.')
+      })
+      .addCase(createRootAnalysis.rejected, (state, action) => {
+        state.rootStatus = 'idle'
+        addHistory(
+          state,
+          'error',
+          action.payload ?? 'Root analysis failed.',
+        )
+      })
   },
 })
 
