@@ -20,9 +20,11 @@ import type {
   CategoryDatum,
   PointerPosition,
   PublicationDatum,
+  ScatterDatum,
 } from '../features/workspace/types'
 import { VegaBarChart } from './VegaBarChart'
 import { VegaLineChart } from './VegaLineChart'
+import { VegaScatterChart } from './VegaScatterChart'
 
 export type AnalysisNodeData = { artifact: AnalysisArtifact }
 export type AnalysisFlowNode = Node<AnalysisNodeData, 'analysis'>
@@ -64,6 +66,8 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   const selectionLabel = currentSelection
     ? 'categoryKeys' in currentSelection
       ? `${currentSelection.categoryKeys.length} categories`
+      : 'minCitations' in currentSelection
+        ? `${currentSelection.startYear}-${currentSelection.endYear}, ${currentSelection.minCitations}-${currentSelection.maxCitations} citations`
       : `${currentSelection.startYear}-${currentSelection.endYear}`
     : ''
 
@@ -124,6 +128,14 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
             {artifact.plan.chartType === 'line' ? (
               <VegaLineChart
                 data={artifact.data as PublicationDatum[]}
+                selectionEnabled={artifact.kind === 'root'}
+                onSelectionChange={handleSelectionChange}
+                onSelectionStart={handleSelectionStart}
+                onSelectionComplete={handleSelectionComplete}
+              />
+            ) : artifact.plan.chartType === 'scatter' ? (
+              <VegaScatterChart
+                data={artifact.data as ScatterDatum[]}
                 selectionEnabled={artifact.kind === 'root'}
                 onSelectionChange={handleSelectionChange}
                 onSelectionStart={handleSelectionStart}

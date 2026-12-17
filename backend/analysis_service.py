@@ -22,9 +22,11 @@ from .db import connect, read_database_config
 from .query_builder import (
     CategoryRootPlan,
     ChildAnalysisPlan,
+    ScatterRootPlan,
     build_category_root_query,
     build_child_analysis_query,
     build_publication_count_query,
+    build_scatter_root_query,
 )
 
 
@@ -46,6 +48,11 @@ TOOL_METADATA = {
         "title": "Most cited publications",
         "description": "Publications ranked by their OpenAlex cited-by count.",
         "dimension": "publication",
+    },
+    "citation_scatter": {
+        "title": "Publication year and citations",
+        "description": "Work-level publication year versus OpenAlex cited-by count.",
+        "dimension": "publication_year,cited_by_count",
     },
 }
 
@@ -93,6 +100,18 @@ def category_selection_keys(
     return list(dict.fromkeys(keys))
 
 
+def citation_bounds(
+    selection: Dict[str, Any],
+) -> tuple[int, int]:
+    minimum = selection.get("minCitations")
+    maximum = selection.get("maxCitations")
+    if not isinstance(minimum, int) or not isinstance(maximum, int):
+        raise ValueError("Scatter selection requires integer citation bounds")
+    if minimum < 0 or minimum > maximum:
+        raise ValueError("Invalid citation selection range")
+    return minimum, maximum
+
+
 def normalize_selection(
     selection: Optional[Dict[str, Any]],
     *,
@@ -108,7 +127,13 @@ def normalize_selection(
         keys = category_selection_keys(selection, required=True)
         return {"categoryKeys": keys}
     from_year, to_year = selection_bounds(selection, required=True)
-    return {"startYear": from_year, "endYear": to_year}
+    normalized = {"startYear": from_year, "endYear": to_year}
+    if "minCitations" in selection or "maxCitations" in selection:
+        minimum, maximum = citation_bounds(selection)
+        normalized.update(
+            {"minCitations": minimum, "maxCitations": maximum}
+        )
+    return normalized
 
 
 def validate_root_selection(
@@ -134,10 +159,17 @@ def validate_root_linked_selection(
         return
     chart_type = root_plan.get("chartType")
     if chart_type == "line":
-        if "categoryKeys" in selection:
+        if "categoryKeys" in selection or "minCitations" in selection:
             raise ValueError("This Root requires a year selection")
         from_year, to_year = selection_bounds(selection, required=True)
         validate_root_selection(root_plan, from_year, to_year)
+        return
+    if chart_type == "scatter":
+        if "categoryKeys" in selection or "minCitations" not in selection:
+            raise ValueError("This Root requires a two-axis numeric selection")
+        from_year, to_year = selection_bounds(selection, required=True)
+        validate_root_selection(root_plan, from_year, to_year)
+        citation_bounds(selection)
         return
     if chart_type != "bar":
         raise ValueError("Unsupported Root chart type")
@@ -165,6 +197,8 @@ def replace_child_lineage(
     tool_id: str,
     from_year: Optional[int],
     to_year: Optional[int],
+    min_citations: Optional[int],
+    max_citations: Optional[int],
     selection_category_keys: Optional[List[str]],
     result_category_keys: List[str],
 ) -> None:
@@ -181,6 +215,9 @@ def replace_child_lineage(
     if from_year is not None and to_year is not None:
         lineage_selection = "AND work.publication_year BETWEEN %s AND %s"
         lineage_parameters.extend([from_year, to_year])
+        if min_citations is not None and max_citations is not None:
+            lineage_selection += " AND work.cited_by_count BETWEEN %s AND %s"
+            lineage_parameters.extend([min_citations, max_citations])
     elif selection_category_keys is not None:
         selection_placeholders = ", ".join(
             ["%s"] * len(selection_category_keys)
@@ -188,7 +225,7 @@ def replace_child_lineage(
         lineage_selection = f"AND scope.mark_key IN ({selection_placeholders})"
         lineage_parameters.extend(selection_category_keys)
 
-    if tool_id == "citation_impact":
+    if tool_id in {"citation_impact", "citation_scatter"}:
         lineage_parameters.extend(result_category_keys)
         cursor.execute(
             f"""
@@ -244,6 +281,8 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         executions.extend(executor_executions)
         if isinstance(plan, CategoryRootPlan):
             sql, parameters = build_category_root_query(plan)
+        elif isinstance(plan, ScatterRootPlan):
+            sql, parameters = build_scatter_root_query(plan)
         else:
             sql, parameters = build_publication_count_query(plan)
 
@@ -267,14 +306,23 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         if provenance is None:
             raise RuntimeError("No completed OpenAlex snapshot is available")
 
-        value_key = "value" if isinstance(plan, CategoryRootPlan) else "publication_count"
-        total_work_count = sum(int(row[value_key]) for row in rows)
+        if isinstance(plan, ScatterRootPlan):
+            total_work_count = len(rows)
+        else:
+            value_key = (
+                "value" if isinstance(plan, CategoryRootPlan) else "publication_count"
+            )
+            total_work_count = sum(int(row[value_key]) for row in rows)
         if total_work_count == 0:
             raise RuntimeError("The Root analysis has no work membership")
         result_columns = (
             ["category_key", "label", "value"]
             if isinstance(plan, CategoryRootPlan)
-            else ["year", "publication_count"]
+            else (
+                ["work_key", "label", "publication_year", "cited_by_count"]
+                if isinstance(plan, ScatterRootPlan)
+                else ["year", "publication_count"]
+            )
         )
         evaluation = evaluate_creation(
             prompt=prompt,
@@ -290,7 +338,11 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                 "sort": (
                     "value_desc"
                     if isinstance(plan, CategoryRootPlan)
-                    else "year_asc"
+                    else (
+                        "work_grain"
+                        if isinstance(plan, ScatterRootPlan)
+                        else "year_asc"
+                    )
                 ),
             },
             adaptation=resolved_request.adaptation,
@@ -338,6 +390,20 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             "fieldConvention": "single_primary_field",
             "populationConvention": "top_n_primary_fields",
         }
+    elif isinstance(plan, ScatterRootPlan):
+        root_plan = {
+            "source": "works",
+            "toolId": plan.tool_id,
+            "dimension": "publication_year,cited_by_count",
+            "metric": "work_points",
+            "chartType": "scatter",
+            "fixedPredicates": [year_predicate],
+            "linkedDimension": None,
+            "xDimension": plan.x_dimension,
+            "yDimension": plan.y_dimension,
+            "grain": plan.grain,
+            "populationConvention": "one_point_per_work",
+        }
     else:
         root_plan = {
             "source": plan.source,
@@ -359,7 +425,11 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             """,
             [
                 artifact_id,
-                plan.tool_id if isinstance(plan, CategoryRootPlan) else None,
+                (
+                    plan.tool_id
+                    if isinstance(plan, (CategoryRootPlan, ScatterRootPlan))
+                    else None
+                ),
                 json.dumps(root_plan),
                 datetime.now(),
             ],
@@ -379,6 +449,17 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                   AND relation.field_id IN ({placeholders})
                 """,
                 [artifact_id, plan.from_year, plan.to_year, *category_keys],
+            )
+        elif isinstance(plan, ScatterRootPlan):
+            cursor.execute(
+                """
+                INSERT INTO artifact_mark_membership
+                    (artifact_id, mark_key, work_id)
+                SELECT %s, openalex_id, openalex_id
+                FROM works
+                WHERE publication_year BETWEEN %s AND %s
+                """,
+                [artifact_id, plan.from_year, plan.to_year],
             )
         else:
             cursor.execute(
@@ -419,6 +500,21 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         description = (
             f"Top {plan.limit} primary research fields by distinct works "
             f"from {plan.from_year} to {plan.to_year}."
+        )
+    elif isinstance(plan, ScatterRootPlan):
+        data = [
+            {
+                "key": str(row["work_key"]),
+                "label": row["label"],
+                "publicationYear": int(row["publication_year"]),
+                "citationCount": int(row["cited_by_count"]),
+            }
+            for row in rows
+        ]
+        title = "Publication year and citation count"
+        description = (
+            f"One point per work from {plan.from_year} to {plan.to_year}; "
+            "citation counts come from the local OpenAlex snapshot."
         )
     else:
         counts = {int(row["year"]): int(row["publication_count"]) for row in rows}
@@ -467,7 +563,7 @@ def create_child_analysis(
     tool_id: str,
     selection: Optional[Dict[str, Any]],
     *,
-    limit: int = 10,
+    limit: Optional[int] = 10,
     executions: Optional[List[Any]] = None,
     adaptation_notice: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -478,18 +574,26 @@ def create_child_analysis(
     normalized_selection = normalize_selection(selection)
     from_year: Optional[int] = None
     to_year: Optional[int] = None
+    min_citations: Optional[int] = None
+    max_citations: Optional[int] = None
     selected_category_keys: Optional[List[str]] = None
     if normalized_selection is not None:
         if "categoryKeys" in normalized_selection:
             selected_category_keys = normalized_selection["categoryKeys"]
         else:
             from_year, to_year = selection_bounds(normalized_selection)
+            if "minCitations" in normalized_selection:
+                min_citations, max_citations = citation_bounds(
+                    normalized_selection
+                )
 
     plan = ChildAnalysisPlan(
         tool_id=tool_id,
         root_artifact_id=root_artifact_id,
         from_year=from_year,
         to_year=to_year,
+        min_citations=min_citations,
+        max_citations=max_citations,
         category_keys=(
             tuple(selected_category_keys)
             if selected_category_keys is not None
@@ -546,6 +650,13 @@ def create_child_analysis(
                 " AND work.publication_year BETWEEN %s AND %s"
             )
             effective_scope_parameters.extend([from_year, to_year])
+            if min_citations is not None and max_citations is not None:
+                effective_scope_sql += (
+                    " AND work.cited_by_count BETWEEN %s AND %s"
+                )
+                effective_scope_parameters.extend(
+                    [min_citations, max_citations]
+                )
         elif selected_category_keys is not None:
             placeholders = ", ".join(["%s"] * len(selected_category_keys))
             effective_scope_sql += f" AND scope.mark_key IN ({placeholders})"
@@ -572,21 +683,31 @@ def create_child_analysis(
             "toolId": tool_id,
             "dimension": metadata["dimension"],
             "metric": (
-                "cited_by_count"
+                "work_points"
+                if tool_id == "citation_scatter"
+                else "cited_by_count"
                 if tool_id == "citation_impact"
                 else "distinct_work_count"
             ),
-            "chartType": "bar",
+            "chartType": (
+                "scatter" if tool_id == "citation_scatter" else "bar"
+            ),
             "fixedPredicates": [],
             "linkedDimension": root_plan["dimension"],
             "linkedSelection": normalized_selection,
-            "sort": "value_desc",
+            "sort": (
+                "work_grain"
+                if tool_id == "citation_scatter"
+                else "value_desc"
+            ),
             "limit": plan.limit,
             "fieldConvention": (
                 "single_primary_field" if tool_id == "research_fields" else None
             ),
             "populationConvention": (
-                "fsu_affiliation_on_each_work"
+                "one_point_per_work"
+                if tool_id == "citation_scatter"
+                else "fsu_affiliation_on_each_work"
                 if tool_id == "author_productivity"
                 else (
                     "works_with_a_primary_field"
@@ -610,7 +731,10 @@ def create_child_analysis(
                 datetime.now(),
             ],
         )
-        category_keys = [str(row["category_key"]) for row in rows]
+        category_keys = [
+            str(row["work_key" if tool_id == "citation_scatter" else "category_key"])
+            for row in rows
+        ]
         replace_child_lineage(
             cursor,
             child_id,
@@ -618,6 +742,8 @@ def create_child_analysis(
             tool_id,
             from_year,
             to_year,
+            min_citations,
+            max_citations,
             selected_category_keys,
             category_keys,
         )
@@ -626,6 +752,8 @@ def create_child_analysis(
 
     if from_year is not None:
         scope_label = f"{from_year}-{to_year}"
+        if min_citations is not None:
+            scope_label += f", {min_citations}-{max_citations} citations"
     elif selected_category_keys is not None:
         scope_label = f"{len(selected_category_keys)} selected categories"
     else:
@@ -637,14 +765,26 @@ def create_child_analysis(
         "title": metadata["title"],
         "description": f"{metadata['description']} Scope: {scope_label}.",
         "sourceLabel": "Deterministic MySQL tool",
-        "data": [
-            {
-                "key": str(row["category_key"]),
-                "label": row["label"],
-                "value": int(row["value"]),
-            }
-            for row in rows
-        ],
+        "data": (
+            [
+                {
+                    "key": str(row["work_key"]),
+                    "label": row["label"],
+                    "publicationYear": int(row["publication_year"]),
+                    "citationCount": int(row["cited_by_count"]),
+                }
+                for row in rows
+            ]
+            if tool_id == "citation_scatter"
+            else [
+                {
+                    "key": str(row["category_key"]),
+                    "label": row["label"],
+                    "value": int(row["value"]),
+                }
+                for row in rows
+            ]
+        ),
         "plan": child_plan,
         "linkedSelection": normalized_selection,
         "diagnostics": {
@@ -684,12 +824,18 @@ def create_child_analysis_from_prompt(
     normalized_selection = normalize_selection(selection)
     from_year: Optional[int] = None
     to_year: Optional[int] = None
+    min_citations: Optional[int] = None
+    max_citations: Optional[int] = None
     selected_category_keys: Optional[List[str]] = None
     if normalized_selection is not None:
         if "categoryKeys" in normalized_selection:
             selected_category_keys = normalized_selection["categoryKeys"]
         else:
             from_year, to_year = selection_bounds(normalized_selection)
+            if "minCitations" in normalized_selection:
+                min_citations, max_citations = citation_bounds(
+                    normalized_selection
+                )
     root_plan = root["plan_json"]
     if isinstance(root_plan, str):
         root_plan = json.loads(root_plan)
@@ -708,6 +854,8 @@ def create_child_analysis_from_prompt(
             root_artifact_id=root_artifact_id,
             from_year=from_year,
             to_year=to_year,
+            min_citations=min_citations,
+            max_citations=max_citations,
             category_keys=(
                 tuple(selected_category_keys)
                 if selected_category_keys is not None
@@ -721,7 +869,11 @@ def create_child_analysis_from_prompt(
             cursor.execute(preview_sql, preview_parameters)
             preview_rows = cursor.fetchall()
             cursor.close()
-        values = [int(row["value"]) for row in preview_rows]
+        values = (
+            [int(row["cited_by_count"]) for row in preview_rows]
+            if tool_id == "citation_scatter"
+            else [int(row["value"]) for row in preview_rows]
+        )
         evaluation = evaluate_creation(
             prompt=prompt,
             request_kind="child",
@@ -730,13 +882,23 @@ def create_child_analysis_from_prompt(
             execution_command=executor_executions[-1].output,
             result_summary={
                 "rowCount": len(preview_rows),
-                "resultColumns": ["category_key", "label", "value"],
+                "resultColumns": (
+                    ["work_key", "label", "publication_year", "cited_by_count"]
+                    if tool_id == "citation_scatter"
+                    else ["category_key", "label", "value"]
+                ),
                 "metric": (
-                    "cited_by_count"
+                    "work_points"
+                    if tool_id == "citation_scatter"
+                    else "cited_by_count"
                     if tool_id == "citation_impact"
                     else "distinct_work_count"
                 ),
-                "sort": "value_desc",
+                "sort": (
+                    "work_grain"
+                    if tool_id == "citation_scatter"
+                    else "value_desc"
+                ),
                 "highestValue": max(values) if values else None,
                 "lowestDisplayedValue": min(values) if values else None,
                 "selection": normalized_selection,
@@ -777,11 +939,17 @@ def filter_child_analyses(
         raise ValueError("A Root selection is required")
     from_year: Optional[int] = None
     to_year: Optional[int] = None
+    min_citations: Optional[int] = None
+    max_citations: Optional[int] = None
     selected_category_keys: Optional[List[str]] = None
     if "categoryKeys" in normalized_selection:
         selected_category_keys = normalized_selection["categoryKeys"]
     else:
         from_year, to_year = selection_bounds(normalized_selection, required=True)
+        if "minCitations" in normalized_selection:
+            min_citations, max_citations = citation_bounds(
+                normalized_selection
+            )
     started_at = perf_counter()
 
     with connect(read_database_config()) as connection:
@@ -838,6 +1006,13 @@ def filter_child_analyses(
                 " AND work.publication_year BETWEEN %s AND %s"
             )
             effective_scope_parameters.extend([from_year, to_year])
+            if min_citations is not None and max_citations is not None:
+                effective_scope_sql += (
+                    " AND work.cited_by_count BETWEEN %s AND %s"
+                )
+                effective_scope_parameters.extend(
+                    [min_citations, max_citations]
+                )
         elif selected_category_keys is not None:
             placeholders = ", ".join(["%s"] * len(selected_category_keys))
             effective_scope_sql += f" AND scope.mark_key IN ({placeholders})"
@@ -856,12 +1031,15 @@ def filter_child_analyses(
             stored_plan = child["plan_json"]
             if isinstance(stored_plan, str):
                 stored_plan = json.loads(stored_plan)
-            limit = int(stored_plan.get("limit", 10))
+            stored_limit = stored_plan.get("limit", 10)
+            limit = int(stored_limit) if stored_limit is not None else None
             query_plan = ChildAnalysisPlan(
                 tool_id=tool_id,
                 root_artifact_id=root_artifact_id,
                 from_year=from_year,
                 to_year=to_year,
+                min_citations=min_citations,
+                max_citations=max_citations,
                 category_keys=(
                     tuple(selected_category_keys)
                     if selected_category_keys is not None
@@ -888,14 +1066,27 @@ def filter_child_analyses(
                 tool_id,
                 from_year,
                 to_year,
+                min_citations,
+                max_citations,
                 selected_category_keys,
-                [str(row["category_key"]) for row in rows],
+                [
+                    str(
+                        row[
+                            "work_key"
+                            if tool_id == "citation_scatter"
+                            else "category_key"
+                        ]
+                    )
+                    for row in rows
+                ],
             )
             scope_label = (
                 f"{from_year}-{to_year}"
                 if from_year is not None
                 else f"{len(selected_category_keys or [])} selected categories"
             )
+            if min_citations is not None:
+                scope_label += f", {min_citations}-{max_citations} citations"
             updates.append(
                 {
                     "artifactId": child["id"],
@@ -906,14 +1097,26 @@ def filter_child_analyses(
                         f"Scope: {scope_label}."
                     ),
                     "sourceLabel": "Deterministic MySQL tool",
-                    "data": [
-                        {
-                            "key": str(row["category_key"]),
-                            "label": row["label"],
-                            "value": int(row["value"]),
-                        }
-                        for row in rows
-                    ],
+                    "data": (
+                        [
+                            {
+                                "key": str(row["work_key"]),
+                                "label": row["label"],
+                                "publicationYear": int(row["publication_year"]),
+                                "citationCount": int(row["cited_by_count"]),
+                            }
+                            for row in rows
+                        ]
+                        if tool_id == "citation_scatter"
+                        else [
+                            {
+                                "key": str(row["category_key"]),
+                                "label": row["label"],
+                                "value": int(row["value"]),
+                            }
+                            for row in rows
+                        ]
+                    ),
                     "plan": updated_plan,
                     "linkedSelection": normalized_selection,
                     "diagnostics": {

@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from backend.analysis_service import (
+    citation_bounds,
     normalize_selection,
     replace_linked_selection,
     selection_bounds,
@@ -28,9 +29,11 @@ from backend.query_builder import (
     CategoryRootPlan,
     ChildAnalysisPlan,
     PublicationCountPlan,
+    ScatterRootPlan,
     build_category_root_query,
     build_child_analysis_query,
     build_publication_count_query,
+    build_scatter_root_query,
 )
 
 
@@ -134,6 +137,76 @@ class QueryBuilderTest(unittest.TestCase):
         self.assertIn("LIMIT 3", sql)
         self.assertEqual(parameters, [2020, 2025])
 
+    def test_scatter_root_query_returns_one_row_per_work(self) -> None:
+        sql, parameters = build_scatter_root_query(
+            ScatterRootPlan(from_year=2021, to_year=2024)
+        )
+
+        self.assertIn("openalex_id AS work_key", sql)
+        self.assertIn("publication_year", sql)
+        self.assertIn("cited_by_count", sql)
+        self.assertNotIn("GROUP BY", sql)
+        self.assertEqual(parameters, [2021, 2024])
+
+    def test_scatter_selection_requires_both_axes_and_valid_boundaries(self) -> None:
+        root_plan = {
+            "chartType": "scatter",
+            "fixedPredicates": [
+                {
+                    "value": {"startYear": 2020, "endYear": 2025},
+                }
+            ],
+        }
+        selection = normalize_selection(
+            {
+                "startYear": 2022,
+                "endYear": 2022,
+                "minCitations": 0,
+                "maxCitations": 0,
+            },
+            required=True,
+        )
+
+        self.assertEqual(citation_bounds(selection), (0, 0))
+        validate_root_linked_selection(root_plan, selection)
+        with self.assertRaises(ValueError):
+            validate_root_linked_selection(
+                root_plan,
+                normalize_selection(
+                    {"startYear": 2022, "endYear": 2023},
+                    required=True,
+                ),
+            )
+        with self.assertRaises(ValueError):
+            normalize_selection(
+                {
+                    "startYear": 2022,
+                    "endYear": 2023,
+                    "minCitations": 5,
+                    "maxCitations": 4,
+                },
+                required=True,
+            )
+
+    def test_scatter_child_applies_both_predicates_to_the_same_work(self) -> None:
+        sql, parameters = build_child_analysis_query(
+            ChildAnalysisPlan(
+                tool_id="citation_scatter",
+                root_artifact_id="root-id",
+                from_year=2021,
+                to_year=2023,
+                min_citations=4,
+                max_citations=12,
+                limit=None,
+            )
+        )
+
+        self.assertIn("work.publication_year BETWEEN %s AND %s", sql)
+        self.assertIn("work.cited_by_count BETWEEN %s AND %s", sql)
+        self.assertIn("work.openalex_id AS work_key", sql)
+        self.assertNotIn("LIMIT", sql)
+        self.assertEqual(parameters, ["root-id", 2021, 2023, 4, 12])
+
     def test_category_selection_is_validated_against_root_domain(self) -> None:
         root_plan = {
             "chartType": "bar",
@@ -235,6 +308,33 @@ class QueryBuilderTest(unittest.TestCase):
         self.assertIsInstance(category_plan, CategoryRootPlan)
         self.assertEqual(category_plan.limit, 3)
 
+        scatter_intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "citation_scatter",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": None,
+                "adaptation": None,
+            },
+            "root",
+        )
+        scatter_plan = _validate_root_plan(
+            {
+                "planType": "root",
+                "toolId": "citation_scatter",
+                "xDimension": "publication_year",
+                "yDimension": "cited_by_count",
+                "grain": "work",
+                "chartType": "scatter",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": None,
+            },
+            scatter_intent,
+        )
+        self.assertIsInstance(scatter_plan, ScatterRootPlan)
+
         child_intent = _validate_intent(
             {
                 "status": "supported",
@@ -259,6 +359,30 @@ class QueryBuilderTest(unittest.TestCase):
             ("research_fields", 10),
         )
 
+        scatter_child_intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "citation_scatter",
+                "fromYear": None,
+                "toYear": None,
+                "limit": None,
+                "adaptation": None,
+            },
+            "child",
+        )
+        self.assertEqual(
+            _validate_child_plan(
+                {
+                    "planType": "child",
+                    "toolId": "citation_scatter",
+                    "chartType": "scatter",
+                    "limit": None,
+                },
+                scatter_child_intent,
+            ),
+            ("citation_scatter", None),
+        )
+
     def test_malformed_or_expanded_agent_plan_is_rejected(self) -> None:
         intent = {
             "status": "supported",
@@ -279,6 +403,21 @@ class QueryBuilderTest(unittest.TestCase):
                 intent,
             )
 
+    def test_no_adaptation_sentinel_is_normalized_to_null(self) -> None:
+        intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "citation_scatter",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": None,
+                "adaptation": "none",
+            },
+            "root",
+        )
+
+        self.assertIsNone(intent["adaptation"])
+
     def test_executor_command_cannot_change_tool_or_parameters(self) -> None:
         _validate_child_execution(
             {
@@ -297,6 +436,11 @@ class QueryBuilderTest(unittest.TestCase):
                 "author_productivity",
                 10,
             )
+        _validate_child_execution(
+            {"executionTool": "citation_scatter", "parameters": {}},
+            "citation_scatter",
+            None,
+        )
 
     def test_evaluator_output_requires_consistent_verdict_shape(self) -> None:
         self.assertEqual(
@@ -324,6 +468,36 @@ class QueryBuilderTest(unittest.TestCase):
                 {
                     "verdict": "pass",
                     "issues": ["Contradiction"],
+                    "revisionInstruction": None,
+                }
+            )
+
+    def test_evaluator_normalizes_safe_issue_variants(self) -> None:
+        self.assertEqual(
+            _validate_evaluation(
+                {
+                    "verdict": "pass",
+                    "issues": "none",
+                    "revisionInstruction": None,
+                }
+            ),
+            ("pass", [], None),
+        )
+        self.assertEqual(
+            _validate_evaluation(
+                {
+                    "verdict": "fail",
+                    "issues": "Unsupported metric",
+                    "revisionInstruction": None,
+                }
+            ),
+            ("fail", ["Unsupported metric"], None),
+        )
+        with self.assertRaises(AgentOutputError):
+            _validate_evaluation(
+                {
+                    "verdict": "pass",
+                    "issues": {"message": "none"},
                     "revisionInstruction": None,
                 }
             )

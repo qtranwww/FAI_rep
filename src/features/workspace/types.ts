@@ -9,6 +9,13 @@ export interface CategoryDatum {
   value: number
 }
 
+export interface ScatterDatum {
+  key: string
+  label: string
+  publicationYear: number
+  citationCount: number
+}
+
 export interface Position {
   x: number
   y: number
@@ -23,7 +30,15 @@ export interface CategorySelection {
   categoryKeys: string[]
 }
 
-export type AnalysisSelection = YearSelection | CategorySelection
+export interface ScatterSelection extends YearSelection {
+  minCitations: number
+  maxCitations: number
+}
+
+export type AnalysisSelection =
+  | YearSelection
+  | CategorySelection
+  | ScatterSelection
 
 export interface PointerPosition {
   x: number
@@ -35,12 +50,15 @@ export interface AnalysisPlan {
   toolId?: AnalysisToolId
   dimension: string
   metric: string
-  chartType: 'line' | 'bar'
+  chartType: 'line' | 'bar' | 'scatter'
   fixedPredicates: Array<Record<string, unknown>>
-  linkedDimension: 'publication_year' | 'research_field' | null
+  linkedDimension: string | null
   linkedSelection?: AnalysisSelection | null
   sort?: string
-  limit?: number
+  limit?: number | null
+  xDimension?: string
+  yDimension?: string
+  grain?: string
   fieldConvention?: string | null
   populationConvention?: string
   categoryDomain?: Array<{ key: string; label: string }>
@@ -70,6 +88,7 @@ export type AnalysisToolId =
   | 'author_productivity'
   | 'research_fields'
   | 'citation_impact'
+  | 'citation_scatter'
 
 export interface AnalysisArtifact {
   id: string
@@ -84,7 +103,7 @@ export interface AnalysisArtifact {
   diagnostics: AnalysisDiagnostics
   position: Position
   linkedSelection: AnalysisSelection | null
-  data: PublicationDatum[] | CategoryDatum[]
+  data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[]
   provenance?: {
     provider: string
     institutionId: string
@@ -102,7 +121,7 @@ export interface RootAnalysisResponse {
   title: string
   description: string
   sourceLabel: string
-  data: PublicationDatum[] | CategoryDatum[]
+  data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[]
   plan: AnalysisPlan
   diagnostics: AnalysisDiagnostics
   provenance: NonNullable<AnalysisArtifact['provenance']>
@@ -116,7 +135,7 @@ export interface ChildAnalysisResponse {
   title: string
   description: string
   sourceLabel: string
-  data: CategoryDatum[]
+  data: CategoryDatum[] | ScatterDatum[]
   plan: AnalysisPlan
   linkedSelection: AnalysisSelection | null
   diagnostics: AnalysisDiagnostics
@@ -129,7 +148,7 @@ export interface FilteredChildResponse {
   title: string
   description: string
   sourceLabel: string
-  data: CategoryDatum[]
+  data: CategoryDatum[] | ScatterDatum[]
   plan: AnalysisPlan
   linkedSelection: AnalysisSelection
   diagnostics: AnalysisDiagnostics

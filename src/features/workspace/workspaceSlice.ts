@@ -177,6 +177,9 @@ function selectionLabel(selection: AnalysisSelection | null): string {
   if ('categoryKeys' in selection) {
     return `${selection.categoryKeys.length} categories`
   }
+  if ('minCitations' in selection) {
+    return `${selection.startYear}-${selection.endYear}, ${selection.minCitations}-${selection.maxCitations} citations`
+  }
   return `${selection.startYear}-${selection.endYear}`
 }
 

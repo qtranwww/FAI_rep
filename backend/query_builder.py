@@ -21,6 +21,16 @@ class CategoryRootPlan:
     metric: str = "distinct_work_count"
 
 
+@dataclass(frozen=True)
+class ScatterRootPlan:
+    tool_id: str = "citation_scatter"
+    from_year: int = 2020
+    to_year: int = 2025
+    x_dimension: str = "publication_year"
+    y_dimension: str = "cited_by_count"
+    grain: str = "work"
+
+
 def build_publication_count_query(
     plan: PublicationCountPlan,
 ) -> Tuple[str, List[int]]:
@@ -79,14 +89,44 @@ def build_category_root_query(
     return sql, [plan.from_year, plan.to_year]
 
 
+def build_scatter_root_query(
+    plan: ScatterRootPlan,
+) -> Tuple[str, List[Any]]:
+    if plan.tool_id != "citation_scatter":
+        raise ValueError("Unsupported scatter Root tool")
+    if plan.x_dimension != "publication_year":
+        raise ValueError("Unsupported scatter X dimension")
+    if plan.y_dimension != "cited_by_count":
+        raise ValueError("Unsupported scatter Y dimension")
+    if plan.grain != "work":
+        raise ValueError("Scatter Root must use work grain")
+    if plan.from_year > plan.to_year:
+        raise ValueError("Invalid year range")
+    if plan.from_year < 2020 or plan.to_year > 2025:
+        raise ValueError("Root year bounds must be inside 2020-2025")
+
+    sql = """
+        SELECT openalex_id AS work_key,
+               COALESCE(title, openalex_id) AS label,
+               publication_year,
+               cited_by_count
+        FROM works
+        WHERE publication_year BETWEEN %s AND %s
+        ORDER BY publication_year, cited_by_count, openalex_id
+    """
+    return sql, [plan.from_year, plan.to_year]
+
+
 @dataclass(frozen=True)
 class ChildAnalysisPlan:
     tool_id: str
     root_artifact_id: str
     from_year: Optional[int] = None
     to_year: Optional[int] = None
+    min_citations: Optional[int] = None
+    max_citations: Optional[int] = None
     category_keys: Optional[Tuple[str, ...]] = None
-    limit: int = 10
+    limit: Optional[int] = 10
 
 
 def build_child_analysis_query(
@@ -96,6 +136,7 @@ def build_child_analysis_query(
         "author_productivity",
         "research_fields",
         "citation_impact",
+        "citation_scatter",
     }:
         raise ValueError("Unsupported analysis tool")
     if (plan.from_year is None) != (plan.to_year is None):
@@ -106,11 +147,27 @@ def build_child_analysis_query(
         and plan.from_year > plan.to_year
     ):
         raise ValueError("Invalid selection range")
+    if (plan.min_citations is None) != (plan.max_citations is None):
+        raise ValueError("Both citation bounds are required")
+    if (
+        plan.min_citations is not None
+        and plan.max_citations is not None
+        and (
+            plan.min_citations < 0
+            or plan.min_citations > plan.max_citations
+        )
+    ):
+        raise ValueError("Invalid citation range")
     if plan.category_keys is not None and not plan.category_keys:
         raise ValueError("Category selection cannot be empty")
-    if plan.category_keys is not None and plan.from_year is not None:
+    if plan.category_keys is not None and (
+        plan.from_year is not None or plan.min_citations is not None
+    ):
         raise ValueError("Year and category selections cannot be combined")
-    if plan.limit not in {3, 5, 10, 20}:
+    if plan.tool_id == "citation_scatter":
+        if plan.limit is not None:
+            raise ValueError("Scatter analysis cannot define a result limit")
+    elif plan.limit not in {3, 5, 10, 20}:
         raise ValueError("Unsupported result limit")
 
     if plan.tool_id == "author_productivity":
@@ -135,6 +192,9 @@ def build_child_analysis_query(
     if plan.from_year is not None and plan.to_year is not None:
         selection_sql = "AND work.publication_year BETWEEN %s AND %s"
         parameters.extend([plan.from_year, plan.to_year])
+        if plan.min_citations is not None and plan.max_citations is not None:
+            selection_sql += " AND work.cited_by_count BETWEEN %s AND %s"
+            parameters.extend([plan.min_citations, plan.max_citations])
     elif plan.category_keys is not None:
         placeholders = ", ".join(["%s"] * len(plan.category_keys))
         selection_sql = f"AND scope.mark_key IN ({placeholders})"
@@ -152,6 +212,22 @@ def build_child_analysis_query(
             GROUP BY work.openalex_id, work.title, work.cited_by_count
             ORDER BY value DESC, label ASC
             LIMIT {plan.limit}
+        """
+        return sql, parameters
+
+    if plan.tool_id == "citation_scatter":
+        sql = f"""
+            SELECT work.openalex_id AS work_key,
+                   COALESCE(work.title, work.openalex_id) AS label,
+                   work.publication_year,
+                   work.cited_by_count
+            FROM artifact_mark_membership scope
+            JOIN works work ON work.openalex_id = scope.work_id
+            WHERE scope.artifact_id = %s
+              {selection_sql}
+            GROUP BY work.openalex_id, work.title,
+                     work.publication_year, work.cited_by_count
+            ORDER BY work.publication_year, work.cited_by_count, work.openalex_id
         """
         return sql, parameters
 

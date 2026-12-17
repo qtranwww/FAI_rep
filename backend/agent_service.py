@@ -2,15 +2,24 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .agent_runtime import AgentExecution, AgentOutputError, run_agent
-from .query_builder import CategoryRootPlan, PublicationCountPlan
+from .query_builder import CategoryRootPlan, PublicationCountPlan, ScatterRootPlan
 
 
-ROOT_INTENTS = {"publication_count_by_year", "research_fields"}
-CHILD_INTENTS = {"author_productivity", "research_fields", "citation_impact"}
+ROOT_INTENTS = {
+    "publication_count_by_year",
+    "research_fields",
+    "citation_scatter",
+}
+CHILD_INTENTS = {
+    "author_productivity",
+    "research_fields",
+    "citation_impact",
+    "citation_scatter",
+}
 SUPPORTED_LIMITS = {3, 5, 10, 20}
 MAX_OUTPUT_REPAIRS = 1
 MAX_EVALUATION_REVISIONS = 1
-RootPlan = Union[PublicationCountPlan, CategoryRootPlan]
+RootPlan = Union[PublicationCountPlan, CategoryRootPlan, ScatterRootPlan]
 
 
 @dataclass(frozen=True)
@@ -25,7 +34,7 @@ class ResolvedRootRequest:
 class ResolvedChildRequest:
     intent: Dict[str, Any]
     tool_id: str
-    limit: int
+    limit: Optional[int]
     adaptation: Optional[str]
     executions: List[AgentExecution]
 
@@ -62,6 +71,12 @@ def _validate_intent(
     adaptation = output["adaptation"]
     if adaptation is not None and not isinstance(adaptation, str):
         raise AgentOutputError("Intent adaptation must be text or null")
+    if isinstance(adaptation, str) and adaptation.strip().lower() in {
+        "none",
+        "null",
+        "no adaptation",
+    }:
+        output = {**output, "adaptation": None}
 
     analysis_kind = output["analysisKind"]
     if request_kind == "root":
@@ -73,9 +88,9 @@ def _validate_intent(
             raise AgentOutputError("Root intent requires integer year bounds")
         if from_year < 2020 or to_year > 2025 or from_year > to_year:
             raise AgentOutputError("Root year bounds must be inside 2020-2025")
-        if analysis_kind == "publication_count_by_year":
+        if analysis_kind in {"publication_count_by_year", "citation_scatter"}:
             if output["limit"] is not None:
-                raise AgentOutputError("A line Root cannot define a result limit")
+                raise AgentOutputError("This Root cannot define a result limit")
         elif output["limit"] not in SUPPORTED_LIMITS:
             raise AgentOutputError("Categorical Root limit is not supported")
     else:
@@ -83,7 +98,10 @@ def _validate_intent(
             raise AgentOutputError("Intent is not supported for a Child analysis")
         if output["fromYear"] is not None or output["toYear"] is not None:
             raise AgentOutputError("Child intent cannot define selection years")
-        if output["limit"] not in SUPPORTED_LIMITS:
+        if analysis_kind == "citation_scatter":
+            if output["limit"] is not None:
+                raise AgentOutputError("A scatter Child cannot define a limit")
+        elif output["limit"] not in SUPPORTED_LIMITS:
             raise AgentOutputError("Child result limit is not supported")
     return output
 
@@ -127,7 +145,7 @@ def _validate_root_plan(
             "toYear": intent["toYear"],
             "limit": None,
         }
-    else:
+    elif intent["analysisKind"] == "research_fields":
         expected = {
             "planType": "root",
             "toolId": "research_fields",
@@ -138,6 +156,18 @@ def _validate_root_plan(
             "toYear": intent["toYear"],
             "limit": intent["limit"],
         }
+    else:
+        expected = {
+            "planType": "root",
+            "toolId": "citation_scatter",
+            "xDimension": "publication_year",
+            "yDimension": "cited_by_count",
+            "grain": "work",
+            "chartType": "scatter",
+            "fromYear": intent["fromYear"],
+            "toYear": intent["toYear"],
+            "limit": None,
+        }
     if output != expected:
         raise AgentOutputError("Planner Agent returned an invalid Root plan")
     if output["toolId"] == "research_fields":
@@ -145,6 +175,11 @@ def _validate_root_plan(
             from_year=int(output["fromYear"]),
             to_year=int(output["toYear"]),
             limit=int(output["limit"]),
+        )
+    if output["toolId"] == "citation_scatter":
+        return ScatterRootPlan(
+            from_year=int(output["fromYear"]),
+            to_year=int(output["toYear"]),
         )
     return PublicationCountPlan(
         from_year=int(output["fromYear"]),
@@ -155,16 +190,18 @@ def _validate_root_plan(
 def _validate_child_plan(
     output: Dict[str, Any],
     intent: Dict[str, Any],
-) -> Tuple[str, int]:
+) -> Tuple[str, Optional[int]]:
+    is_scatter = intent["analysisKind"] == "citation_scatter"
     expected = {
         "planType": "child",
         "toolId": intent["analysisKind"],
-        "chartType": "bar",
+        "chartType": "scatter" if is_scatter else "bar",
         "limit": intent["limit"],
     }
     if output != expected:
         raise AgentOutputError("Planner Agent returned an invalid Child plan")
-    return str(output["toolId"]), int(output["limit"])
+    limit = output["limit"]
+    return str(output["toolId"]), int(limit) if limit is not None else None
 
 
 def root_plan_payload(plan: RootPlan) -> Dict[str, Any]:
@@ -179,6 +216,18 @@ def root_plan_payload(plan: RootPlan) -> Dict[str, Any]:
             "toYear": plan.to_year,
             "limit": plan.limit,
         }
+    if isinstance(plan, ScatterRootPlan):
+        return {
+            "planType": "root",
+            "toolId": plan.tool_id,
+            "xDimension": plan.x_dimension,
+            "yDimension": plan.y_dimension,
+            "grain": plan.grain,
+            "chartType": "scatter",
+            "fromYear": plan.from_year,
+            "toYear": plan.to_year,
+            "limit": None,
+        }
     return {
         "planType": "root",
         "toolId": "publication_count_by_year",
@@ -191,11 +240,11 @@ def root_plan_payload(plan: RootPlan) -> Dict[str, Any]:
     }
 
 
-def child_plan_payload(tool_id: str, limit: int) -> Dict[str, Any]:
+def child_plan_payload(tool_id: str, limit: Optional[int]) -> Dict[str, Any]:
     return {
         "planType": "child",
         "toolId": tool_id,
-        "chartType": "bar",
+        "chartType": "scatter" if tool_id == "citation_scatter" else "bar",
         "limit": limit,
     }
 
@@ -230,7 +279,7 @@ def _run_child_planner(
     prompt: str,
     intent: Dict[str, Any],
     feedback: Optional[str] = None,
-) -> Tuple[str, int, List[AgentExecution]]:
+) -> Tuple[str, Optional[int], List[AgentExecution]]:
     executions: List[AgentExecution] = []
     repair_feedback = feedback
     for attempt in range(MAX_OUTPUT_REPAIRS + 1):
@@ -288,7 +337,7 @@ def revise_child_plan(
     prompt: str,
     intent: Dict[str, Any],
     feedback: str,
-) -> Tuple[str, int, List[AgentExecution]]:
+) -> Tuple[str, Optional[int], List[AgentExecution]]:
     return _run_child_planner(prompt, intent, feedback)
 
 
@@ -303,6 +352,14 @@ def _validate_root_execution(
                 "fromYear": plan.from_year,
                 "toYear": plan.to_year,
                 "limit": plan.limit,
+            },
+        }
+    elif isinstance(plan, ScatterRootPlan):
+        expected = {
+            "executionTool": "citation_scatter",
+            "parameters": {
+                "fromYear": plan.from_year,
+                "toYear": plan.to_year,
             },
         }
     else:
@@ -320,11 +377,11 @@ def _validate_root_execution(
 def _validate_child_execution(
     output: Dict[str, Any],
     tool_id: str,
-    limit: int,
+    limit: Optional[int],
 ) -> None:
     expected = {
         "executionTool": tool_id,
-        "parameters": {"limit": limit},
+        "parameters": {} if limit is None else {"limit": limit},
     }
     if output != expected:
         raise AgentOutputError("Executor Agent returned an invalid Child command")
@@ -356,7 +413,7 @@ def authorize_root_execution(
 
 def authorize_child_execution(
     tool_id: str,
-    limit: int,
+    limit: Optional[int],
 ) -> List[AgentExecution]:
     executions: List[AgentExecution] = []
     feedback: Optional[str] = None
@@ -387,6 +444,19 @@ def _validate_evaluation(output: Dict[str, Any]) -> Tuple[str, List[str], Option
     revision_instruction = output["revisionInstruction"]
     if verdict not in {"pass", "revise", "fail"}:
         raise AgentOutputError("Evaluator Agent returned an invalid verdict")
+    if issues is None and verdict == "pass":
+        issues = []
+    elif isinstance(issues, str):
+        stripped_issue = issues.strip()
+        if verdict == "pass" and stripped_issue.lower() in {
+            "",
+            "none",
+            "no issues",
+            "null",
+        }:
+            issues = []
+        elif stripped_issue:
+            issues = [stripped_issue]
     if not isinstance(issues, list) or not all(
         isinstance(issue, str) and issue.strip() for issue in issues
     ):
