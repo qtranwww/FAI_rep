@@ -4,14 +4,14 @@ import {
   type Node,
   type NodeProps,
 } from '@xyflow/react'
-import { useCallback } from 'react'
+import { useCallback, useState, type FormEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useAppDispatch, useAppSelector } from '../app/hooks'
 import {
   applyFiltering,
   clearSelectionAnchor,
   completeSelection,
-  runAnalysisTool,
+  createChildAnalysis,
   setCurrentSelection,
 } from '../features/workspace/workspaceSlice'
 import type {
@@ -30,6 +30,8 @@ export type AnalysisFlowNode = Node<AnalysisNodeData, 'analysis'>
 export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   const { artifact } = data
   const dispatch = useAppDispatch()
+  const [askSelectionKey, setAskSelectionKey] = useState<string | null>(null)
+  const [question, setQuestion] = useState('')
   const {
     currentSelection,
     filterStatus,
@@ -47,24 +49,37 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
     [dispatch],
   )
   const handleSelectionStart = useCallback(
-    () => dispatch(clearSelectionAnchor()),
+    () => {
+      setAskSelectionKey(null)
+      setQuestion('')
+      dispatch(clearSelectionAnchor())
+    },
     [dispatch],
   )
 
-  function runSelectedTool(toolId: 'author_productivity' | 'research_fields') {
+  const selectionKey = currentSelection
+    ? `${currentSelection.startYear}-${currentSelection.endYear}`
+    : null
+  const askOpen = selectionKey !== null && askSelectionKey === selectionKey
+
+  function submitSelectedQuestion(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
     if (
       !root ||
       !currentSelection ||
+      !question.trim() ||
       toolStatus === 'loading' ||
       filterStatus === 'loading'
     ) return
     void dispatch(
-      runAnalysisTool({
+      createChildAnalysis({
         rootArtifactId: root.serverArtifactId,
-        toolId,
+        prompt: question,
         selection: currentSelection,
       }),
     )
+    setQuestion('')
+    setAskSelectionKey(null)
   }
 
   function filterChildren() {
@@ -123,6 +138,22 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
               <div><dt>Effective scope</dt><dd>{artifact.diagnostics.effectiveScopeCount}</dd></div>
               <div><dt>Validation</dt><dd>{artifact.diagnostics.validation}</dd></div>
               <div><dt>Model calls</dt><dd>{artifact.diagnostics.modelCalls}</dd></div>
+              {artifact.diagnostics.agentTrace?.length ? (
+                <>
+                  <div>
+                    <dt>Agents</dt>
+                    <dd>{artifact.diagnostics.agentTrace.map((trace) => trace.agent).join(' → ')}</dd>
+                  </div>
+                  <div>
+                    <dt>Model</dt>
+                    <dd>{artifact.diagnostics.agentTrace[0].model}</dd>
+                  </div>
+                  <div>
+                    <dt>OpenCode sessions</dt>
+                    <dd>{artifact.diagnostics.agentTrace.map((trace) => trace.sessionId ?? 'unknown').join(', ')}</dd>
+                  </div>
+                </>
+              ) : null}
               {artifact.plan.populationConvention ? (
                 <div><dt>Convention</dt><dd>{artifact.plan.populationConvention}</dd></div>
               ) : null}
@@ -144,23 +175,52 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
       </article>
       {artifact.kind === 'root' && currentSelection && selectionAnchor
         ? createPortal(
-            <div
-              className="floating-actions"
+            askOpen ? (
+              <form
+                className="inline-question question-toolbar"
+                onSubmit={submitSelectedQuestion}
+                style={{
+                  position: 'fixed',
+                  left: Math.max(8, Math.min(selectionAnchor.x + 12, window.innerWidth - 408)),
+                  top: Math.max(8, Math.min(selectionAnchor.y + 12, window.innerHeight - 112)),
+                  zIndex: 3000,
+                }}
+              >
+                <span>{currentSelection.startYear}-{currentSelection.endYear}</span>
+                <textarea
+                  autoFocus
+                  aria-label="Ask question"
+                  value={question}
+                  onChange={(event) => setQuestion(event.target.value)}
+                  placeholder="Enter prompt:"
+                />
+                <button type="submit" disabled={!question.trim() || toolStatus === 'loading'}>
+                  Ask
+                </button>
+              </form>
+            ) : (
+              <div
+                className="floating-actions"
               style={{
                 left: Math.max(8, Math.min(selectionAnchor.x + 12, window.innerWidth - 310)),
                 top: Math.max(8, Math.min(selectionAnchor.y + 12, window.innerHeight - 52)),
               }}
             >
-              <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={() => runSelectedTool('author_productivity')}>
-                FSU authors
-              </button>
-              <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={() => runSelectedTool('research_fields')}>
-                Fields
+              <button
+                type="button"
+                disabled={toolStatus === 'loading' || filterStatus === 'loading'}
+                onClick={() => {
+                  setQuestion('')
+                  setAskSelectionKey(selectionKey)
+                }}
+              >
+                Ask Question
               </button>
               <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={filterChildren}>
                 Filtering
               </button>
-            </div>,
+              </div>
+            ),
             document.body,
           )
         : null}

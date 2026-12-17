@@ -4,8 +4,12 @@ from time import perf_counter
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
+from .agent_service import (
+    agent_diagnostics,
+    resolve_child_request,
+    resolve_root_request,
+)
 from .db import connect, read_database_config
-from .prompt_adapter import adapt_root_prompt
 from .query_builder import (
     ChildAnalysisPlan,
     build_child_analysis_query,
@@ -126,7 +130,8 @@ def replace_child_lineage(
 
 
 def create_root_analysis(prompt: str) -> Dict[str, Any]:
-    plan = adapt_root_prompt(prompt)
+    resolved_request = resolve_root_request(prompt)
+    plan = resolved_request.plan
     sql, parameters = build_publication_count_query(plan)
     artifact_id = str(uuid4())
     root_plan = {
@@ -209,7 +214,10 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
     return {
         "artifactId": artifact_id,
         "title": "FSU publications by year",
-        "description": "Distinct works in the local OpenAlex snapshot.",
+        "description": (
+            f"Distinct works in the local OpenAlex snapshot from "
+            f"{plan.from_year} to {plan.to_year}."
+        ),
         "sourceLabel": "OpenAlex / MySQL",
         "data": data,
         "plan": root_plan,
@@ -219,8 +227,9 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             "effectiveScopeCount": root_scope_count,
             "sql": compact_sql(sql),
             "parameters": parameters,
-            "modelCalls": 0,
+            **agent_diagnostics(resolved_request.executions),
         },
+        "adaptationNotice": resolved_request.adaptation,
         "provenance": {
             "provider": provenance["provider"],
             "institutionId": provenance["institution_id"],
@@ -238,6 +247,10 @@ def create_child_analysis(
     root_artifact_id: str,
     tool_id: str,
     selection: Optional[Dict[str, Any]],
+    *,
+    limit: int = 10,
+    executions: Optional[List[Any]] = None,
+    adaptation_notice: Optional[str] = None,
 ) -> Dict[str, Any]:
     metadata = TOOL_METADATA.get(tool_id)
     if metadata is None:
@@ -250,6 +263,7 @@ def create_child_analysis(
         root_artifact_id=root_artifact_id,
         from_year=from_year,
         to_year=to_year,
+        limit=limit,
     )
     sql, parameters = build_child_analysis_query(plan)
 
@@ -387,9 +401,43 @@ def create_child_analysis(
             "effectiveScopeCount": effective_scope_count,
             "sql": compact_sql(sql),
             "parameters": parameters,
-            "modelCalls": 0,
+            **(
+                agent_diagnostics(executions)
+                if executions is not None
+                else {"modelCalls": 0, "agentTrace": []}
+            ),
         },
+        "adaptationNotice": adaptation_notice,
     }
+
+
+def create_child_analysis_from_prompt(
+    root_artifact_id: str,
+    prompt: str,
+    selection: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    with connect(read_database_config()) as connection:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT kind FROM analysis_artifacts WHERE id = %s",
+            [root_artifact_id],
+        )
+        root = cursor.fetchone()
+        cursor.close()
+    if root is None:
+        raise ValueError("Root artifact does not exist")
+    if root["kind"] != "root":
+        raise ValueError("Children can only be created from a Root artifact")
+
+    resolved_request = resolve_child_request(prompt)
+    return create_child_analysis(
+        root_artifact_id,
+        resolved_request.tool_id,
+        selection,
+        limit=resolved_request.limit,
+        executions=resolved_request.executions,
+        adaptation_notice=resolved_request.adaptation,
+    )
 
 
 def filter_child_analyses(

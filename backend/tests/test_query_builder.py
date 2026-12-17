@@ -5,8 +5,13 @@ from backend.analysis_service import (
     selection_bounds,
     validate_root_selection,
 )
+from backend.agent_runtime import AgentOutputError, parse_opencode_events
+from backend.agent_service import (
+    _validate_child_plan,
+    _validate_intent,
+    _validate_root_plan,
+)
 from backend.prepare_analysis_data import is_fsu_affiliated
-from backend.prompt_adapter import adapt_root_prompt
 from backend.query_builder import (
     ChildAnalysisPlan,
     PublicationCountPlan,
@@ -93,18 +98,85 @@ class QueryBuilderTest(unittest.TestCase):
         self.assertIn("publication_year BETWEEN %s AND %s", sql)
         self.assertEqual(parameters, [2020, 2025])
 
-    def test_prompt_adapter_accepts_reference_prompt_and_demo_alias(self) -> None:
-        self.assertEqual(adapt_root_prompt("demo"), PublicationCountPlan())
+    def test_validated_agent_outputs_create_only_allowlisted_plans(self) -> None:
+        root_intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "publication_count_by_year",
+                "fromYear": 2021,
+                "toYear": 2024,
+                "adaptation": None,
+            },
+            "root",
+        )
+        root_plan = _validate_root_plan(
+            {
+                "planType": "root",
+                "dimension": "publication_year",
+                "metric": "distinct_work_count",
+                "chartType": "line",
+                "fromYear": 2021,
+                "toYear": 2024,
+            },
+            root_intent,
+        )
+        self.assertEqual(root_plan.from_year, 2021)
+        self.assertEqual(root_plan.to_year, 2024)
+
+        child_intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "research_fields",
+                "fromYear": None,
+                "toYear": None,
+                "adaptation": None,
+            },
+            "child",
+        )
         self.assertEqual(
-            adapt_root_prompt(
-                "Show the number of FSU publications by year from 2020 to 2025."
+            _validate_child_plan(
+                {
+                    "planType": "child",
+                    "toolId": "research_fields",
+                    "chartType": "bar",
+                    "limit": 10,
+                },
+                child_intent,
             ),
-            PublicationCountPlan(),
+            ("research_fields", 10),
         )
 
-    def test_prompt_adapter_rejects_other_intents(self) -> None:
-        with self.assertRaises(ValueError):
-            adapt_root_prompt("forecast publications")
+    def test_malformed_or_expanded_agent_plan_is_rejected(self) -> None:
+        intent = {
+            "status": "supported",
+            "analysisKind": "author_productivity",
+            "fromYear": None,
+            "toYear": None,
+            "adaptation": None,
+        }
+        with self.assertRaises(AgentOutputError):
+            _validate_child_plan(
+                {
+                    "planType": "child",
+                    "toolId": "raw_sql",
+                    "chartType": "bar",
+                    "limit": 10,
+                },
+                intent,
+            )
+
+    def test_opencode_json_events_are_parsed_without_accepting_other_text(self) -> None:
+        output = "\n".join(
+            [
+                '{"type":"step_start","sessionID":"session-1"}',
+                '{"type":"text","sessionID":"session-1","part":'
+                '{"type":"text","text":"{\\\"status\\\":\\\"ok\\\"}"}}',
+            ]
+        )
+        parsed, session_id, event_count = parse_opencode_events(output)
+        self.assertEqual(parsed, {"status": "ok"})
+        self.assertEqual(session_id, "session-1")
+        self.assertEqual(event_count, 2)
 
     def test_author_tool_is_restricted_to_root_and_counts_distinct_works(self) -> None:
         sql, parameters = build_child_analysis_query(

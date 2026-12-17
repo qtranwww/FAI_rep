@@ -2,7 +2,6 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useState,
   type FormEvent,
   type KeyboardEvent,
 } from 'react'
@@ -23,8 +22,8 @@ import {
 } from './components/AnalysisNode'
 import { useAppDispatch, useAppSelector } from './app/hooks'
 import {
+  createChildAnalysis,
   createRootAnalysis,
-  runAnalysisTool,
   setPrompt,
   setNodePosition,
 } from './features/workspace/workspaceSlice'
@@ -63,18 +62,25 @@ function SendIcon() {
 
 function Sidebar() {
   const dispatch = useAppDispatch()
-  const { currentSelection, filterStatus, history, prompt, root, rootStatus, toolStatus } = useAppSelector(
+  const { filterStatus, history, prompt, root, rootStatus, toolStatus } = useAppSelector(
     (state) => state.workspace,
   )
-  const [useSelection, setUseSelection] = useState(false)
-  const inputDisabled = root !== null || rootStatus === 'loading'
+  const inputDisabled = rootStatus === 'loading' || toolStatus === 'loading' || filterStatus === 'loading'
   const submitDisabled = inputDisabled || !prompt.trim()
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
 
     if (!submitDisabled) {
-      void dispatch(createRootAnalysis(prompt))
+      if (root) {
+        void dispatch(createChildAnalysis({
+          rootArtifactId: root.serverArtifactId,
+          prompt,
+          selection: null,
+        }))
+      } else {
+        void dispatch(createRootAnalysis(prompt))
+      }
     }
   }
 
@@ -83,20 +89,17 @@ function Sidebar() {
       event.preventDefault()
 
       if (!submitDisabled) {
-        void dispatch(createRootAnalysis(prompt))
+        if (root) {
+          void dispatch(createChildAnalysis({
+            rootArtifactId: root.serverArtifactId,
+            prompt,
+            selection: null,
+          }))
+        } else {
+          void dispatch(createRootAnalysis(prompt))
+        }
       }
     }
-  }
-
-  function runTool(toolId: 'author_productivity' | 'research_fields') {
-    if (!root || toolStatus === 'loading' || filterStatus === 'loading') return
-    void dispatch(
-      runAnalysisTool({
-        rootArtifactId: root.serverArtifactId,
-        toolId,
-        selection: useSelection ? currentSelection : null,
-      }),
-    )
   }
 
   return (
@@ -112,46 +115,19 @@ function Sidebar() {
         ))}
       </div>
 
-      {root ? (
-        <section className="tool-test" aria-label="Tool Test">
-          <div className="tool-test__header">
-            <strong>Tool Test</strong>
-            <label>
-              <input
-                type="checkbox"
-                checked={useSelection}
-                disabled={!currentSelection}
-                onChange={(event) => setUseSelection(event.target.checked)}
-              />
-              {currentSelection
-                ? `Use ${currentSelection.startYear}-${currentSelection.endYear}`
-                : 'Full Root'}
-            </label>
-          </div>
-          <div className="tool-test__actions">
-            <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={() => runTool('author_productivity')}>
-              FSU authors
-            </button>
-            <button type="button" disabled={toolStatus === 'loading' || filterStatus === 'loading'} onClick={() => runTool('research_fields')}>
-              Research fields
-            </button>
-          </div>
-        </section>
-      ) : null}
-
       <form className="prompt" onSubmit={handleSubmit}>
         <div className="prompt__field">
           <textarea
             id="analysis-prompt"
             aria-label="Enter prompt"
-            value={root ? '' : prompt}
+            value={prompt}
             onChange={(event) => dispatch(setPrompt(event.target.value))}
             onKeyDown={handleKeyDown}
             placeholder={
               rootStatus === 'loading'
                 ? 'Loading...'
-                : inputDisabled
-                  ? 'Root created.'
+                : toolStatus === 'loading'
+                  ? 'Thinking...'
                   : 'Enter prompt:'
             }
             rows={3}

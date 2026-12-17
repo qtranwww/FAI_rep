@@ -46,6 +46,13 @@ export interface AnalysisDiagnostics {
   sql: string
   parameters: Array<string | number | null>
   modelCalls: number
+  agentTrace?: Array<{
+    agent: string
+    model: string
+    sessionId: string | null
+    elapsedMs: number
+    eventCount: number
+  }>
 }
 
 export interface EffectiveParameters {
@@ -89,6 +96,7 @@ export interface RootAnalysisResponse {
   plan: AnalysisPlan
   diagnostics: AnalysisDiagnostics
   provenance: NonNullable<AnalysisArtifact['provenance']>
+  adaptationNotice: string | null
 }
 
 export interface ChildAnalysisResponse {
@@ -102,6 +110,7 @@ export interface ChildAnalysisResponse {
   plan: AnalysisPlan
   linkedSelection: YearSelection | null
   diagnostics: AnalysisDiagnostics
+  adaptationNotice: string | null
 }
 
 export interface FilteredChildResponse {
@@ -129,6 +138,6 @@ export interface FilterAnalysisResponse {
 
 export interface HistoryEntry {
   id: number
-  type: 'question' | 'success' | 'error'
+  type: 'question' | 'success' | 'notice' | 'error'
   message: string
 }

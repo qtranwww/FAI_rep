@@ -2,6 +2,7 @@ from flask import Flask, jsonify, request
 
 from .analysis_service import (
     create_child_analysis,
+    create_child_analysis_from_prompt,
     create_root_analysis,
     filter_child_analyses,
 )
@@ -61,6 +62,30 @@ def create_app() -> Flask:
         try:
             return jsonify(
                 create_child_analysis(root_artifact_id, tool_id, selection)
+            )
+        except ValueError as error:
+            return jsonify({"message": str(error)}), 422
+        except Exception as error:
+            return jsonify({"message": str(error)}), 503
+
+    @app.post("/api/analyses/child")
+    def child_analysis():
+        body = request.get_json(silent=True) or {}
+        root_artifact_id = body.get("rootArtifactId")
+        prompt = body.get("prompt")
+        selection = body.get("selection")
+        if not isinstance(root_artifact_id, str) or not root_artifact_id:
+            return jsonify({"message": "rootArtifactId is required"}), 400
+        if not isinstance(prompt, str) or not prompt.strip():
+            return jsonify({"message": "A non-empty prompt is required"}), 400
+
+        try:
+            return jsonify(
+                create_child_analysis_from_prompt(
+                    root_artifact_id,
+                    prompt.strip(),
+                    selection,
+                )
             )
         except ValueError as error:
             return jsonify({"message": str(error)}), 422

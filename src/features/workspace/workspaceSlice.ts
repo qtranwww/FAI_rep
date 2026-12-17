@@ -72,6 +72,37 @@ export const runAnalysisTool = createAsyncThunk<
   }
 })
 
+interface ChildRequest {
+  rootArtifactId: string
+  prompt: string
+  selection: YearSelection | null
+}
+
+export const createChildAnalysis = createAsyncThunk<
+  ChildAnalysisResponse,
+  ChildRequest,
+  { rejectValue: string }
+>('workspace/createChildAnalysis', async (request, { rejectWithValue }) => {
+  try {
+    const response = await fetch('/api/analyses/child', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    })
+    const body = (await response.json()) as ChildAnalysisResponse & {
+      message?: string
+    }
+    if (!response.ok) {
+      return rejectWithValue(body.message ?? 'Child analysis failed.')
+    }
+    return body
+  } catch {
+    return rejectWithValue(
+      'Cannot reach the Flask API. Start the backend and try again.',
+    )
+  }
+})
+
 interface FilterRequest {
   rootArtifactId: string
   selection: YearSelection
@@ -222,6 +253,9 @@ const workspaceSlice = createSlice({
         }
         state.rootStatus = 'idle'
         addHistory(state, 'success', 'Created BM1 with materialized Root Scope.')
+        if (action.payload.adaptationNotice) {
+          addHistory(state, 'notice', action.payload.adaptationNotice)
+        }
       })
       .addCase(createRootAnalysis.rejected, (state, action) => {
         state.rootStatus = 'idle'
@@ -270,6 +304,47 @@ const workspaceSlice = createSlice({
       .addCase(runAnalysisTool.rejected, (state, action) => {
         state.toolStatus = 'idle'
         addHistory(state, 'error', action.payload ?? 'Analysis tool failed.')
+      })
+      .addCase(createChildAnalysis.pending, (state, action) => {
+        if (state.toolStatus === 'loading') return
+        state.toolStatus = 'loading'
+        state.prompt = ''
+        state.selectionAnchor = null
+        addHistory(state, 'question', action.meta.arg.prompt.trim())
+      })
+      .addCase(createChildAnalysis.fulfilled, (state, action) => {
+        if (!state.root) {
+          state.toolStatus = 'idle'
+          return
+        }
+        const child: AnalysisArtifact = {
+          id: action.payload.nodeId,
+          serverArtifactId: action.payload.artifactId,
+          kind: 'child',
+          parentId: state.root.id,
+          title: action.payload.title,
+          description: action.payload.description,
+          sourceLabel: action.payload.sourceLabel,
+          prompt: action.meta.arg.prompt.trim(),
+          plan: action.payload.plan,
+          diagnostics: action.payload.diagnostics,
+          position: getChildPosition(state.root.position, state.children.length),
+          linkedSelection: action.payload.linkedSelection,
+          data: action.payload.data,
+        }
+        state.children.push(child)
+        state.effectiveParameters[child.id] = {
+          linkedSelection: child.linkedSelection,
+        }
+        state.toolStatus = 'idle'
+        addHistory(state, 'success', `Created ${child.id}; validation passed.`)
+        if (action.payload.adaptationNotice) {
+          addHistory(state, 'notice', action.payload.adaptationNotice)
+        }
+      })
+      .addCase(createChildAnalysis.rejected, (state, action) => {
+        state.toolStatus = 'idle'
+        addHistory(state, 'error', action.payload ?? 'Child analysis failed.')
       })
       .addCase(applyFiltering.pending, (state, action) => {
         if (state.filterStatus === 'loading') return
