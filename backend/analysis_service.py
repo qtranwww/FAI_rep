@@ -22,15 +22,22 @@ from .db import connect, read_database_config
 from .query_builder import (
     CategoryRootPlan,
     ChildAnalysisPlan,
+    ProportionRootPlan,
     ScatterRootPlan,
     build_category_root_query,
     build_child_analysis_query,
     build_publication_count_query,
+    build_proportion_root_query,
     build_scatter_root_query,
 )
 
 
 TOOL_METADATA = {
+    "publication_count_by_year": {
+        "title": "Publications by year",
+        "description": "Distinct publications grouped by publication year.",
+        "dimension": "publication_year",
+    },
     "author_productivity": {
         "title": "Most productive FSU authors",
         "description": (
@@ -54,11 +61,33 @@ TOOL_METADATA = {
         "description": "Work-level publication year versus OpenAlex cited-by count.",
         "dimension": "publication_year,cited_by_count",
     },
+    "open_access_breakdown": {
+        "title": "Open-access distribution",
+        "description": "Publications partitioned by OpenAlex open-access status.",
+        "dimension": "open_access_status",
+    },
 }
 
 
 def compact_sql(sql: str) -> str:
     return " ".join(sql.split())
+
+
+def proportion_data(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    denominator = sum(int(row["value"]) for row in rows)
+    return [
+        {
+            "key": str(row["category_key"]),
+            "label": row["label"],
+            "value": int(row["value"]),
+            "percentage": (
+                round(int(row["value"]) * 100 / denominator, 2)
+                if denominator
+                else 0
+            ),
+        }
+        for row in rows
+    ]
 
 
 def selection_bounds(
@@ -171,7 +200,7 @@ def validate_root_linked_selection(
         validate_root_selection(root_plan, from_year, to_year)
         citation_bounds(selection)
         return
-    if chart_type != "bar":
+    if chart_type not in {"bar", "donut"}:
         raise ValueError("Unsupported Root chart type")
     keys = category_selection_keys(selection, required=True)
     allowed_keys = {
@@ -242,6 +271,50 @@ def replace_child_lineage(
         )
         return
 
+    if tool_id == "publication_count_by_year":
+        lineage_parameters.extend(result_category_keys)
+        cursor.execute(
+            f"""
+            INSERT IGNORE INTO artifact_mark_membership
+                (artifact_id, mark_key, work_id)
+            SELECT %s, CAST(work.publication_year AS CHAR), scope.work_id
+            FROM artifact_mark_membership scope
+            JOIN works work ON work.openalex_id = scope.work_id
+            WHERE scope.artifact_id = %s
+              {lineage_selection}
+              AND work.publication_year IN ({result_placeholders})
+            """,
+            lineage_parameters,
+        )
+        return
+
+    if tool_id == "open_access_breakdown":
+        lineage_parameters.extend(result_category_keys)
+        cursor.execute(
+            f"""
+            INSERT IGNORE INTO artifact_mark_membership
+                (artifact_id, mark_key, work_id)
+            SELECT %s,
+                   CASE
+                       WHEN work.is_open_access = TRUE THEN 'open'
+                       WHEN work.is_open_access = FALSE THEN 'closed'
+                       ELSE 'unknown'
+                   END,
+                   scope.work_id
+            FROM artifact_mark_membership scope
+            JOIN works work ON work.openalex_id = scope.work_id
+            WHERE scope.artifact_id = %s
+              {lineage_selection}
+              AND CASE
+                      WHEN work.is_open_access = TRUE THEN 'open'
+                      WHEN work.is_open_access = FALSE THEN 'closed'
+                      ELSE 'unknown'
+                  END IN ({result_placeholders})
+            """,
+            lineage_parameters,
+        )
+        return
+
     relation_table = (
         "work_authors" if tool_id == "author_productivity" else "work_primary_fields"
     )
@@ -281,6 +354,8 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         executions.extend(executor_executions)
         if isinstance(plan, CategoryRootPlan):
             sql, parameters = build_category_root_query(plan)
+        elif isinstance(plan, ProportionRootPlan):
+            sql, parameters = build_proportion_root_query(plan)
         elif isinstance(plan, ScatterRootPlan):
             sql, parameters = build_scatter_root_query(plan)
         else:
@@ -310,14 +385,16 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             total_work_count = len(rows)
         else:
             value_key = (
-                "value" if isinstance(plan, CategoryRootPlan) else "publication_count"
+                "value"
+                if isinstance(plan, (CategoryRootPlan, ProportionRootPlan))
+                else "publication_count"
             )
             total_work_count = sum(int(row[value_key]) for row in rows)
         if total_work_count == 0:
             raise RuntimeError("The Root analysis has no work membership")
         result_columns = (
             ["category_key", "label", "value"]
-            if isinstance(plan, CategoryRootPlan)
+            if isinstance(plan, (CategoryRootPlan, ProportionRootPlan))
             else (
                 ["work_key", "label", "publication_year", "cited_by_count"]
                 if isinstance(plan, ScatterRootPlan)
@@ -336,7 +413,9 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                 "totalDistinctWorks": total_work_count,
                 "resultColumns": result_columns,
                 "sort": (
-                    "value_desc"
+                    "partition_order"
+                    if isinstance(plan, ProportionRootPlan)
+                    else "value_desc"
                     if isinstance(plan, CategoryRootPlan)
                     else (
                         "work_grain"
@@ -390,6 +469,26 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             "fieldConvention": "single_primary_field",
             "populationConvention": "top_n_primary_fields",
         }
+    elif isinstance(plan, ProportionRootPlan):
+        category_domain = [
+            {"key": str(row["category_key"]), "label": row["label"]}
+            for row in rows
+        ]
+        root_plan = {
+            "source": "works",
+            "toolId": plan.tool_id,
+            "dimension": plan.dimension,
+            "metric": plan.metric,
+            "chartType": "donut",
+            "fixedPredicates": [year_predicate],
+            "linkedDimension": None,
+            "sort": "partition_order",
+            "limit": None,
+            "categoryDomain": category_domain,
+            "denominatorConvention": "all_distinct_works_in_root_scope",
+            "unknownCategory": "unknown",
+            "populationConvention": "exclusive_open_access_partition",
+        }
     elif isinstance(plan, ScatterRootPlan):
         root_plan = {
             "source": "works",
@@ -427,7 +526,10 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                 artifact_id,
                 (
                     plan.tool_id
-                    if isinstance(plan, (CategoryRootPlan, ScatterRootPlan))
+                    if isinstance(
+                        plan,
+                        (CategoryRootPlan, ScatterRootPlan, ProportionRootPlan),
+                    )
                     else None
                 ),
                 json.dumps(root_plan),
@@ -449,6 +551,23 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                   AND relation.field_id IN ({placeholders})
                 """,
                 [artifact_id, plan.from_year, plan.to_year, *category_keys],
+            )
+        elif isinstance(plan, ProportionRootPlan):
+            cursor.execute(
+                """
+                INSERT INTO artifact_mark_membership
+                    (artifact_id, mark_key, work_id)
+                SELECT %s,
+                       CASE
+                           WHEN is_open_access = TRUE THEN 'open'
+                           WHEN is_open_access = FALSE THEN 'closed'
+                           ELSE 'unknown'
+                       END,
+                       openalex_id
+                FROM works
+                WHERE publication_year BETWEEN %s AND %s
+                """,
+                [artifact_id, plan.from_year, plan.to_year],
             )
         elif isinstance(plan, ScatterRootPlan):
             cursor.execute(
@@ -500,6 +619,13 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         description = (
             f"Top {plan.limit} primary research fields by distinct works "
             f"from {plan.from_year} to {plan.to_year}."
+        )
+    elif isinstance(plan, ProportionRootPlan):
+        data = proportion_data(rows)
+        title = "Open-access distribution"
+        description = (
+            f"Open, closed, and unknown access status as a share of all "
+            f"distinct works from {plan.from_year} to {plan.to_year}."
         )
     elif isinstance(plan, ScatterRootPlan):
         data = [
@@ -690,14 +816,24 @@ def create_child_analysis(
                 else "distinct_work_count"
             ),
             "chartType": (
-                "scatter" if tool_id == "citation_scatter" else "bar"
+                "line"
+                if tool_id == "publication_count_by_year"
+                else "scatter"
+                if tool_id == "citation_scatter"
+                else "donut"
+                if tool_id == "open_access_breakdown"
+                else "bar"
             ),
             "fixedPredicates": [],
             "linkedDimension": root_plan["dimension"],
             "linkedSelection": normalized_selection,
             "sort": (
-                "work_grain"
+                "year_asc"
+                if tool_id == "publication_count_by_year"
+                else "work_grain"
                 if tool_id == "citation_scatter"
+                else "partition_order"
+                if tool_id == "open_access_breakdown"
                 else "value_desc"
             ),
             "limit": plan.limit,
@@ -705,8 +841,12 @@ def create_child_analysis(
                 "single_primary_field" if tool_id == "research_fields" else None
             ),
             "populationConvention": (
-                "one_point_per_work"
+                "distinct_works_by_year"
+                if tool_id == "publication_count_by_year"
+                else "one_point_per_work"
                 if tool_id == "citation_scatter"
+                else "exclusive_open_access_partition"
+                if tool_id == "open_access_breakdown"
                 else "fsu_affiliation_on_each_work"
                 if tool_id == "author_productivity"
                 else (
@@ -714,6 +854,11 @@ def create_child_analysis(
                     if tool_id == "research_fields"
                     else "works_ranked_by_cited_by_count"
                 )
+            ),
+            "denominatorConvention": (
+                "all_distinct_works_in_effective_scope"
+                if tool_id == "open_access_breakdown"
+                else None
             ),
         }
         cursor.execute(
@@ -732,7 +877,15 @@ def create_child_analysis(
             ],
         )
         category_keys = [
-            str(row["work_key" if tool_id == "citation_scatter" else "category_key"])
+            str(
+                row[
+                    "year"
+                    if tool_id == "publication_count_by_year"
+                    else "work_key"
+                    if tool_id == "citation_scatter"
+                    else "category_key"
+                ]
+            )
             for row in rows
         ]
         replace_child_lineage(
@@ -776,6 +929,16 @@ def create_child_analysis(
                 for row in rows
             ]
             if tool_id == "citation_scatter"
+            else [
+                {
+                    "year": int(row["year"]),
+                    "publicationCount": int(row["publication_count"]),
+                }
+                for row in rows
+            ]
+            if tool_id == "publication_count_by_year"
+            else proportion_data(rows)
+            if tool_id == "open_access_breakdown"
             else [
                 {
                     "key": str(row["category_key"]),
@@ -872,6 +1035,8 @@ def create_child_analysis_from_prompt(
         values = (
             [int(row["cited_by_count"]) for row in preview_rows]
             if tool_id == "citation_scatter"
+            else [int(row["publication_count"]) for row in preview_rows]
+            if tool_id == "publication_count_by_year"
             else [int(row["value"]) for row in preview_rows]
         )
         evaluation = evaluate_creation(
@@ -885,11 +1050,15 @@ def create_child_analysis_from_prompt(
                 "resultColumns": (
                     ["work_key", "label", "publication_year", "cited_by_count"]
                     if tool_id == "citation_scatter"
+                    else ["year", "publication_count"]
+                    if tool_id == "publication_count_by_year"
                     else ["category_key", "label", "value"]
                 ),
                 "metric": (
                     "work_points"
                     if tool_id == "citation_scatter"
+                    else "distinct_work_count"
+                    if tool_id == "publication_count_by_year"
                     else "cited_by_count"
                     if tool_id == "citation_impact"
                     else "distinct_work_count"
@@ -897,6 +1066,10 @@ def create_child_analysis_from_prompt(
                 "sort": (
                     "work_grain"
                     if tool_id == "citation_scatter"
+                    else "year_asc"
+                    if tool_id == "publication_count_by_year"
+                    else "partition_order"
+                    if tool_id == "open_access_breakdown"
                     else "value_desc"
                 ),
                 "highestValue": max(values) if values else None,
@@ -1074,6 +1247,8 @@ def filter_child_analyses(
                         row[
                             "work_key"
                             if tool_id == "citation_scatter"
+                            else "year"
+                            if tool_id == "publication_count_by_year"
                             else "category_key"
                         ]
                     )
@@ -1108,6 +1283,16 @@ def filter_child_analyses(
                             for row in rows
                         ]
                         if tool_id == "citation_scatter"
+                        else [
+                            {
+                                "year": int(row["year"]),
+                                "publicationCount": int(row["publication_count"]),
+                            }
+                            for row in rows
+                        ]
+                        if tool_id == "publication_count_by_year"
+                        else proportion_data(rows)
+                        if tool_id == "open_access_breakdown"
                         else [
                             {
                                 "key": str(row["category_key"]),

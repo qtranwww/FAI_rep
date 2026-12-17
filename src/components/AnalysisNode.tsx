@@ -20,10 +20,12 @@ import type {
   CategoryDatum,
   PointerPosition,
   PublicationDatum,
+  ProportionDatum,
   ScatterDatum,
 } from '../features/workspace/types'
 import { VegaBarChart } from './VegaBarChart'
 import { VegaLineChart } from './VegaLineChart'
+import { VegaDonutChart } from './VegaDonutChart'
 import { VegaScatterChart } from './VegaScatterChart'
 
 export type AnalysisNodeData = { artifact: AnalysisArtifact }
@@ -141,6 +143,14 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
                 onSelectionStart={handleSelectionStart}
                 onSelectionComplete={handleSelectionComplete}
               />
+            ) : artifact.plan.chartType === 'donut' ? (
+              <VegaDonutChart
+                data={artifact.data as ProportionDatum[]}
+                selectionEnabled={artifact.kind === 'root'}
+                onSelectionChange={handleSelectionChange}
+                onSelectionStart={handleSelectionStart}
+                onSelectionComplete={handleSelectionComplete}
+              />
             ) : (
               <VegaBarChart
                 data={artifact.data as CategoryDatum[]}
@@ -179,6 +189,9 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
               ) : null}
               {artifact.plan.populationConvention ? (
                 <div><dt>Convention</dt><dd>{artifact.plan.populationConvention}</dd></div>
+              ) : null}
+              {artifact.plan.denominatorConvention ? (
+                <div><dt>Denominator</dt><dd>{artifact.plan.denominatorConvention}</dd></div>
               ) : null}
             </dl>
             <span>Parameterized SQL</span>

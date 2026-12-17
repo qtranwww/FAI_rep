@@ -16,6 +16,10 @@ export interface ScatterDatum {
   citationCount: number
 }
 
+export interface ProportionDatum extends CategoryDatum {
+  percentage: number
+}
+
 export interface Position {
   x: number
   y: number
@@ -50,7 +54,7 @@ export interface AnalysisPlan {
   toolId?: AnalysisToolId
   dimension: string
   metric: string
-  chartType: 'line' | 'bar' | 'scatter'
+  chartType: 'line' | 'bar' | 'scatter' | 'donut'
   fixedPredicates: Array<Record<string, unknown>>
   linkedDimension: string | null
   linkedSelection?: AnalysisSelection | null
@@ -61,6 +65,8 @@ export interface AnalysisPlan {
   grain?: string
   fieldConvention?: string | null
   populationConvention?: string
+  denominatorConvention?: string | null
+  unknownCategory?: string
   categoryDomain?: Array<{ key: string; label: string }>
 }
 
@@ -85,10 +91,12 @@ export interface EffectiveParameters {
 }
 
 export type AnalysisToolId =
+  | 'publication_count_by_year'
   | 'author_productivity'
   | 'research_fields'
   | 'citation_impact'
   | 'citation_scatter'
+  | 'open_access_breakdown'
 
 export interface AnalysisArtifact {
   id: string
@@ -103,7 +111,7 @@ export interface AnalysisArtifact {
   diagnostics: AnalysisDiagnostics
   position: Position
   linkedSelection: AnalysisSelection | null
-  data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[]
+  data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[] | ProportionDatum[]
   provenance?: {
     provider: string
     institutionId: string
@@ -121,7 +129,7 @@ export interface RootAnalysisResponse {
   title: string
   description: string
   sourceLabel: string
-  data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[]
+  data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[] | ProportionDatum[]
   plan: AnalysisPlan
   diagnostics: AnalysisDiagnostics
   provenance: NonNullable<AnalysisArtifact['provenance']>
@@ -135,7 +143,7 @@ export interface ChildAnalysisResponse {
   title: string
   description: string
   sourceLabel: string
-  data: CategoryDatum[] | ScatterDatum[]
+  data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[] | ProportionDatum[]
   plan: AnalysisPlan
   linkedSelection: AnalysisSelection | null
   diagnostics: AnalysisDiagnostics
@@ -148,7 +156,7 @@ export interface FilteredChildResponse {
   title: string
   description: string
   sourceLabel: string
-  data: CategoryDatum[] | ScatterDatum[]
+  data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[] | ProportionDatum[]
   plan: AnalysisPlan
   linkedSelection: AnalysisSelection
   diagnostics: AnalysisDiagnostics

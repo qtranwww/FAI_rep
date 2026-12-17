@@ -31,6 +31,15 @@ class ScatterRootPlan:
     grain: str = "work"
 
 
+@dataclass(frozen=True)
+class ProportionRootPlan:
+    tool_id: str = "open_access_breakdown"
+    from_year: int = 2020
+    to_year: int = 2025
+    dimension: str = "open_access_status"
+    metric: str = "distinct_work_count"
+
+
 def build_publication_count_query(
     plan: PublicationCountPlan,
 ) -> Tuple[str, List[int]]:
@@ -117,6 +126,40 @@ def build_scatter_root_query(
     return sql, [plan.from_year, plan.to_year]
 
 
+def build_proportion_root_query(
+    plan: ProportionRootPlan,
+) -> Tuple[str, List[Any]]:
+    if plan.tool_id != "open_access_breakdown":
+        raise ValueError("Unsupported proportion Root tool")
+    if plan.dimension != "open_access_status":
+        raise ValueError("Unsupported proportion Root dimension")
+    if plan.metric != "distinct_work_count":
+        raise ValueError("Unsupported proportion Root metric")
+    if plan.from_year > plan.to_year:
+        raise ValueError("Invalid year range")
+    if plan.from_year < 2020 or plan.to_year > 2025:
+        raise ValueError("Root year bounds must be inside 2020-2025")
+
+    sql = """
+        SELECT CASE
+                   WHEN is_open_access = TRUE THEN 'open'
+                   WHEN is_open_access = FALSE THEN 'closed'
+                   ELSE 'unknown'
+               END AS category_key,
+               CASE
+                   WHEN is_open_access = TRUE THEN 'Open access'
+                   WHEN is_open_access = FALSE THEN 'Closed access'
+                   ELSE 'Unknown'
+               END AS label,
+               COUNT(DISTINCT openalex_id) AS value
+        FROM works
+        WHERE publication_year BETWEEN %s AND %s
+        GROUP BY category_key, label
+        ORDER BY FIELD(category_key, 'open', 'closed', 'unknown')
+    """
+    return sql, [plan.from_year, plan.to_year]
+
+
 @dataclass(frozen=True)
 class ChildAnalysisPlan:
     tool_id: str
@@ -137,6 +180,8 @@ def build_child_analysis_query(
         "research_fields",
         "citation_impact",
         "citation_scatter",
+        "open_access_breakdown",
+        "publication_count_by_year",
     }:
         raise ValueError("Unsupported analysis tool")
     if (plan.from_year is None) != (plan.to_year is None):
@@ -164,9 +209,13 @@ def build_child_analysis_query(
         plan.from_year is not None or plan.min_citations is not None
     ):
         raise ValueError("Year and category selections cannot be combined")
-    if plan.tool_id == "citation_scatter":
+    if plan.tool_id in {
+        "citation_scatter",
+        "open_access_breakdown",
+        "publication_count_by_year",
+    }:
         if plan.limit is not None:
-            raise ValueError("Scatter analysis cannot define a result limit")
+            raise ValueError("This analysis cannot define a result limit")
     elif plan.limit not in {3, 5, 10, 20}:
         raise ValueError("Unsupported result limit")
 
@@ -215,6 +264,19 @@ def build_child_analysis_query(
         """
         return sql, parameters
 
+    if plan.tool_id == "publication_count_by_year":
+        sql = f"""
+            SELECT work.publication_year AS year,
+                   COUNT(DISTINCT scope.work_id) AS publication_count
+            FROM artifact_mark_membership scope
+            JOIN works work ON work.openalex_id = scope.work_id
+            WHERE scope.artifact_id = %s
+              {selection_sql}
+            GROUP BY work.publication_year
+            ORDER BY work.publication_year
+        """
+        return sql, parameters
+
     if plan.tool_id == "citation_scatter":
         sql = f"""
             SELECT work.openalex_id AS work_key,
@@ -228,6 +290,28 @@ def build_child_analysis_query(
             GROUP BY work.openalex_id, work.title,
                      work.publication_year, work.cited_by_count
             ORDER BY work.publication_year, work.cited_by_count, work.openalex_id
+        """
+        return sql, parameters
+
+    if plan.tool_id == "open_access_breakdown":
+        sql = f"""
+            SELECT CASE
+                       WHEN work.is_open_access = TRUE THEN 'open'
+                       WHEN work.is_open_access = FALSE THEN 'closed'
+                       ELSE 'unknown'
+                   END AS category_key,
+                   CASE
+                       WHEN work.is_open_access = TRUE THEN 'Open access'
+                       WHEN work.is_open_access = FALSE THEN 'Closed access'
+                       ELSE 'Unknown'
+                   END AS label,
+                   COUNT(DISTINCT scope.work_id) AS value
+            FROM artifact_mark_membership scope
+            JOIN works work ON work.openalex_id = scope.work_id
+            WHERE scope.artifact_id = %s
+              {selection_sql}
+            GROUP BY category_key, label
+            ORDER BY FIELD(category_key, 'open', 'closed', 'unknown')
         """
         return sql, parameters
 

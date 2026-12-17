@@ -2,24 +2,37 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .agent_runtime import AgentExecution, AgentOutputError, run_agent
-from .query_builder import CategoryRootPlan, PublicationCountPlan, ScatterRootPlan
+from .query_builder import (
+    CategoryRootPlan,
+    ProportionRootPlan,
+    PublicationCountPlan,
+    ScatterRootPlan,
+)
 
 
 ROOT_INTENTS = {
     "publication_count_by_year",
     "research_fields",
     "citation_scatter",
+    "open_access_breakdown",
 }
 CHILD_INTENTS = {
+    "publication_count_by_year",
     "author_productivity",
     "research_fields",
     "citation_impact",
     "citation_scatter",
+    "open_access_breakdown",
 }
 SUPPORTED_LIMITS = {3, 5, 10, 20}
 MAX_OUTPUT_REPAIRS = 1
 MAX_EVALUATION_REVISIONS = 1
-RootPlan = Union[PublicationCountPlan, CategoryRootPlan, ScatterRootPlan]
+RootPlan = Union[
+    PublicationCountPlan,
+    CategoryRootPlan,
+    ScatterRootPlan,
+    ProportionRootPlan,
+]
 
 
 @dataclass(frozen=True)
@@ -88,7 +101,11 @@ def _validate_intent(
             raise AgentOutputError("Root intent requires integer year bounds")
         if from_year < 2020 or to_year > 2025 or from_year > to_year:
             raise AgentOutputError("Root year bounds must be inside 2020-2025")
-        if analysis_kind in {"publication_count_by_year", "citation_scatter"}:
+        if analysis_kind in {
+            "publication_count_by_year",
+            "citation_scatter",
+            "open_access_breakdown",
+        }:
             if output["limit"] is not None:
                 raise AgentOutputError("This Root cannot define a result limit")
         elif output["limit"] not in SUPPORTED_LIMITS:
@@ -98,7 +115,11 @@ def _validate_intent(
             raise AgentOutputError("Intent is not supported for a Child analysis")
         if output["fromYear"] is not None or output["toYear"] is not None:
             raise AgentOutputError("Child intent cannot define selection years")
-        if analysis_kind == "citation_scatter":
+        if analysis_kind in {
+            "publication_count_by_year",
+            "citation_scatter",
+            "open_access_breakdown",
+        }:
             if output["limit"] is not None:
                 raise AgentOutputError("A scatter Child cannot define a limit")
         elif output["limit"] not in SUPPORTED_LIMITS:
@@ -156,7 +177,7 @@ def _validate_root_plan(
             "toYear": intent["toYear"],
             "limit": intent["limit"],
         }
-    else:
+    elif intent["analysisKind"] == "citation_scatter":
         expected = {
             "planType": "root",
             "toolId": "citation_scatter",
@@ -164,6 +185,17 @@ def _validate_root_plan(
             "yDimension": "cited_by_count",
             "grain": "work",
             "chartType": "scatter",
+            "fromYear": intent["fromYear"],
+            "toYear": intent["toYear"],
+            "limit": None,
+        }
+    else:
+        expected = {
+            "planType": "root",
+            "toolId": "open_access_breakdown",
+            "dimension": "open_access_status",
+            "metric": "distinct_work_count",
+            "chartType": "donut",
             "fromYear": intent["fromYear"],
             "toYear": intent["toYear"],
             "limit": None,
@@ -181,6 +213,11 @@ def _validate_root_plan(
             from_year=int(output["fromYear"]),
             to_year=int(output["toYear"]),
         )
+    if output["toolId"] == "open_access_breakdown":
+        return ProportionRootPlan(
+            from_year=int(output["fromYear"]),
+            to_year=int(output["toYear"]),
+        )
     return PublicationCountPlan(
         from_year=int(output["fromYear"]),
         to_year=int(output["toYear"]),
@@ -191,11 +228,19 @@ def _validate_child_plan(
     output: Dict[str, Any],
     intent: Dict[str, Any],
 ) -> Tuple[str, Optional[int]]:
-    is_scatter = intent["analysisKind"] == "citation_scatter"
+    chart_type = (
+        "line"
+        if intent["analysisKind"] == "publication_count_by_year"
+        else "scatter"
+        if intent["analysisKind"] == "citation_scatter"
+        else "donut"
+        if intent["analysisKind"] == "open_access_breakdown"
+        else "bar"
+    )
     expected = {
         "planType": "child",
         "toolId": intent["analysisKind"],
-        "chartType": "scatter" if is_scatter else "bar",
+        "chartType": chart_type,
         "limit": intent["limit"],
     }
     if output != expected:
@@ -228,6 +273,17 @@ def root_plan_payload(plan: RootPlan) -> Dict[str, Any]:
             "toYear": plan.to_year,
             "limit": None,
         }
+    if isinstance(plan, ProportionRootPlan):
+        return {
+            "planType": "root",
+            "toolId": plan.tool_id,
+            "dimension": plan.dimension,
+            "metric": plan.metric,
+            "chartType": "donut",
+            "fromYear": plan.from_year,
+            "toYear": plan.to_year,
+            "limit": None,
+        }
     return {
         "planType": "root",
         "toolId": "publication_count_by_year",
@@ -244,7 +300,15 @@ def child_plan_payload(tool_id: str, limit: Optional[int]) -> Dict[str, Any]:
     return {
         "planType": "child",
         "toolId": tool_id,
-        "chartType": "scatter" if tool_id == "citation_scatter" else "bar",
+        "chartType": (
+            "line"
+            if tool_id == "publication_count_by_year"
+            else "scatter"
+            if tool_id == "citation_scatter"
+            else "donut"
+            if tool_id == "open_access_breakdown"
+            else "bar"
+        ),
         "limit": limit,
     }
 
@@ -357,6 +421,14 @@ def _validate_root_execution(
     elif isinstance(plan, ScatterRootPlan):
         expected = {
             "executionTool": "citation_scatter",
+            "parameters": {
+                "fromYear": plan.from_year,
+                "toYear": plan.to_year,
+            },
+        }
+    elif isinstance(plan, ProportionRootPlan):
+        expected = {
+            "executionTool": "open_access_breakdown",
             "parameters": {
                 "fromYear": plan.from_year,
                 "toYear": plan.to_year,

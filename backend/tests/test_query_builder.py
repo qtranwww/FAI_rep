@@ -4,6 +4,7 @@ from unittest.mock import patch
 from backend.analysis_service import (
     citation_bounds,
     normalize_selection,
+    proportion_data,
     replace_linked_selection,
     selection_bounds,
     validate_root_linked_selection,
@@ -29,10 +30,12 @@ from backend.query_builder import (
     CategoryRootPlan,
     ChildAnalysisPlan,
     PublicationCountPlan,
+    ProportionRootPlan,
     ScatterRootPlan,
     build_category_root_query,
     build_child_analysis_query,
     build_publication_count_query,
+    build_proportion_root_query,
     build_scatter_root_query,
 )
 
@@ -147,6 +150,55 @@ class QueryBuilderTest(unittest.TestCase):
         self.assertIn("cited_by_count", sql)
         self.assertNotIn("GROUP BY", sql)
         self.assertEqual(parameters, [2021, 2024])
+
+    def test_open_access_root_is_an_exclusive_partition(self) -> None:
+        sql, parameters = build_proportion_root_query(ProportionRootPlan())
+
+        self.assertIn("WHEN is_open_access = TRUE THEN 'open'", sql)
+        self.assertIn("WHEN is_open_access = FALSE THEN 'closed'", sql)
+        self.assertIn("ELSE 'unknown'", sql)
+        self.assertIn("COUNT(DISTINCT openalex_id)", sql)
+        self.assertEqual(parameters, [2020, 2025])
+
+        data = proportion_data(
+            [
+                {"category_key": "open", "label": "Open access", "value": 3},
+                {"category_key": "closed", "label": "Closed access", "value": 1},
+            ]
+        )
+        self.assertEqual(sum(item["value"] for item in data), 4)
+        self.assertEqual(sum(item["percentage"] for item in data), 100)
+
+    def test_open_access_child_respects_root_mark_selection(self) -> None:
+        sql, parameters = build_child_analysis_query(
+            ChildAnalysisPlan(
+                tool_id="open_access_breakdown",
+                root_artifact_id="root-id",
+                category_keys=("open", "unknown"),
+                limit=None,
+            )
+        )
+
+        self.assertIn("scope.mark_key IN (%s, %s)", sql)
+        self.assertIn("COUNT(DISTINCT scope.work_id)", sql)
+        self.assertIn("work.is_open_access", sql)
+        self.assertNotIn("LIMIT", sql)
+        self.assertEqual(parameters, ["root-id", "open", "unknown"])
+
+    def test_line_child_groups_selected_root_works_by_year(self) -> None:
+        sql, parameters = build_child_analysis_query(
+            ChildAnalysisPlan(
+                tool_id="publication_count_by_year",
+                root_artifact_id="root-id",
+                category_keys=("open",),
+                limit=None,
+            )
+        )
+
+        self.assertIn("work.publication_year AS year", sql)
+        self.assertIn("COUNT(DISTINCT scope.work_id)", sql)
+        self.assertIn("scope.mark_key IN (%s)", sql)
+        self.assertEqual(parameters, ["root-id", "open"])
 
     def test_scatter_selection_requires_both_axes_and_valid_boundaries(self) -> None:
         root_plan = {
@@ -335,6 +387,32 @@ class QueryBuilderTest(unittest.TestCase):
         )
         self.assertIsInstance(scatter_plan, ScatterRootPlan)
 
+        proportion_intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "open_access_breakdown",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": None,
+                "adaptation": None,
+            },
+            "root",
+        )
+        proportion_plan = _validate_root_plan(
+            {
+                "planType": "root",
+                "toolId": "open_access_breakdown",
+                "dimension": "open_access_status",
+                "metric": "distinct_work_count",
+                "chartType": "donut",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": None,
+            },
+            proportion_intent,
+        )
+        self.assertIsInstance(proportion_plan, ProportionRootPlan)
+
         child_intent = _validate_intent(
             {
                 "status": "supported",
@@ -381,6 +459,54 @@ class QueryBuilderTest(unittest.TestCase):
                 scatter_child_intent,
             ),
             ("citation_scatter", None),
+        )
+
+        proportion_child_intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "open_access_breakdown",
+                "fromYear": None,
+                "toYear": None,
+                "limit": None,
+                "adaptation": None,
+            },
+            "child",
+        )
+        self.assertEqual(
+            _validate_child_plan(
+                {
+                    "planType": "child",
+                    "toolId": "open_access_breakdown",
+                    "chartType": "donut",
+                    "limit": None,
+                },
+                proportion_child_intent,
+            ),
+            ("open_access_breakdown", None),
+        )
+
+        line_child_intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "publication_count_by_year",
+                "fromYear": None,
+                "toYear": None,
+                "limit": None,
+                "adaptation": None,
+            },
+            "child",
+        )
+        self.assertEqual(
+            _validate_child_plan(
+                {
+                    "planType": "child",
+                    "toolId": "publication_count_by_year",
+                    "chartType": "line",
+                    "limit": None,
+                },
+                line_child_intent,
+            ),
+            ("publication_count_by_year", None),
         )
 
     def test_malformed_or_expanded_agent_plan_is_rejected(self) -> None:
