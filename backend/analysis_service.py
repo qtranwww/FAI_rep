@@ -5,9 +5,18 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from .agent_service import (
+    MAX_EVALUATION_REVISIONS,
     agent_diagnostics,
+    authorize_child_execution,
+    authorize_root_execution,
+    child_plan_payload,
+    evaluate_creation,
+    evaluation_error,
     resolve_child_request,
     resolve_root_request,
+    revise_child_plan,
+    revise_root_plan,
+    root_plan_payload,
 )
 from .db import connect, read_database_config
 from .query_builder import (
@@ -132,7 +141,68 @@ def replace_child_lineage(
 def create_root_analysis(prompt: str) -> Dict[str, Any]:
     resolved_request = resolve_root_request(prompt)
     plan = resolved_request.plan
-    sql, parameters = build_publication_count_query(plan)
+    executions = list(resolved_request.executions)
+    rows: List[Dict[str, Any]] = []
+    provenance: Dict[str, Any]
+
+    for revision_index in range(MAX_EVALUATION_REVISIONS + 1):
+        executor_executions = authorize_root_execution(plan)
+        executions.extend(executor_executions)
+        sql, parameters = build_publication_count_query(plan)
+
+        with connect(read_database_config()) as connection:
+            cursor = connection.cursor(dictionary=True)
+            cursor.execute(sql, parameters)
+            rows = cursor.fetchall()
+            cursor.execute(
+                """
+                SELECT provider, institution_id, institution_ror,
+                       requested_from_year, requested_to_year, completed_at,
+                       imported_work_count, source_filter
+                FROM snapshot_imports
+                WHERE status = 'completed'
+                ORDER BY completed_at DESC, id DESC
+                LIMIT 1
+                """
+            )
+            provenance = cursor.fetchone()
+            cursor.close()
+        if provenance is None:
+            raise RuntimeError("No completed OpenAlex snapshot is available")
+
+        total_work_count = sum(int(row["publication_count"]) for row in rows)
+        if total_work_count == 0:
+            raise RuntimeError("The Root analysis has no work membership")
+        evaluation = evaluate_creation(
+            prompt=prompt,
+            request_kind="root",
+            intent=resolved_request.intent,
+            plan=root_plan_payload(plan),
+            execution_command=executor_executions[-1].output,
+            result_summary={
+                "rowCount": len(rows),
+                "nonzeroGroupCount": len(rows),
+                "totalDistinctWorks": total_work_count,
+                "resultColumns": ["year", "publication_count"],
+                "sort": "year_asc",
+            },
+            adaptation=resolved_request.adaptation,
+            revision_available=revision_index < MAX_EVALUATION_REVISIONS,
+        )
+        executions.extend(evaluation.executions)
+        if evaluation.verdict == "pass":
+            break
+        if evaluation.verdict == "fail" or not evaluation.revision_instruction:
+            raise evaluation_error(evaluation)
+        plan, planner_executions = revise_root_plan(
+            prompt,
+            resolved_request.intent,
+            evaluation.revision_instruction,
+        )
+        executions.extend(planner_executions)
+    else:
+        raise RuntimeError("The bounded Root revision loop did not finish")
+
     artifact_id = str(uuid4())
     root_plan = {
         "source": plan.source,
@@ -154,24 +224,6 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
 
     with connect(read_database_config()) as connection:
         cursor = connection.cursor(dictionary=True)
-        cursor.execute(sql, parameters)
-        rows = cursor.fetchall()
-        cursor.execute(
-            """
-            SELECT provider, institution_id, institution_ror,
-                   requested_from_year, requested_to_year, completed_at,
-                   imported_work_count, source_filter
-            FROM snapshot_imports
-            WHERE status = 'completed'
-            ORDER BY completed_at DESC, id DESC
-            LIMIT 1
-            """
-        )
-        provenance = cursor.fetchone()
-        if provenance is None:
-            cursor.close()
-            raise RuntimeError("No completed OpenAlex snapshot is available")
-
         cursor.execute(
             """
             INSERT INTO analysis_artifacts
@@ -201,9 +253,6 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         connection.commit()
         cursor.close()
 
-    if root_scope_count == 0:
-        raise RuntimeError("The Root analysis has no work membership")
-
     counts = {int(row["year"]): int(row["publication_count"]) for row in rows}
     data: List[Dict[str, int]] = [
         {"year": year, "publicationCount": counts.get(year, 0)}
@@ -227,7 +276,7 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             "effectiveScopeCount": root_scope_count,
             "sql": compact_sql(sql),
             "parameters": parameters,
-            **agent_diagnostics(resolved_request.executions),
+            **agent_diagnostics(executions),
         },
         "adaptationNotice": resolved_request.adaptation,
         "provenance": {
@@ -419,7 +468,7 @@ def create_child_analysis_from_prompt(
     with connect(read_database_config()) as connection:
         cursor = connection.cursor(dictionary=True)
         cursor.execute(
-            "SELECT kind FROM analysis_artifacts WHERE id = %s",
+            "SELECT kind, plan_json FROM analysis_artifacts WHERE id = %s",
             [root_artifact_id],
         )
         root = cursor.fetchone()
@@ -429,13 +478,72 @@ def create_child_analysis_from_prompt(
     if root["kind"] != "root":
         raise ValueError("Children can only be created from a Root artifact")
 
+    from_year, to_year = selection_bounds(selection)
+    root_plan = root["plan_json"]
+    if isinstance(root_plan, str):
+        root_plan = json.loads(root_plan)
+    validate_root_selection(root_plan, from_year, to_year)
+
     resolved_request = resolve_child_request(prompt)
+    tool_id = resolved_request.tool_id
+    limit = resolved_request.limit
+    executions = list(resolved_request.executions)
+
+    for revision_index in range(MAX_EVALUATION_REVISIONS + 1):
+        executor_executions = authorize_child_execution(tool_id, limit)
+        executions.extend(executor_executions)
+        preview_plan = ChildAnalysisPlan(
+            tool_id=tool_id,
+            root_artifact_id=root_artifact_id,
+            from_year=from_year,
+            to_year=to_year,
+            limit=limit,
+        )
+        preview_sql, preview_parameters = build_child_analysis_query(preview_plan)
+        with connect(read_database_config()) as connection:
+            cursor = connection.cursor(dictionary=True)
+            cursor.execute(preview_sql, preview_parameters)
+            preview_rows = cursor.fetchall()
+            cursor.close()
+        values = [int(row["value"]) for row in preview_rows]
+        evaluation = evaluate_creation(
+            prompt=prompt,
+            request_kind="child",
+            intent=resolved_request.intent,
+            plan=child_plan_payload(tool_id, limit),
+            execution_command=executor_executions[-1].output,
+            result_summary={
+                "rowCount": len(preview_rows),
+                "resultColumns": ["category_key", "label", "value"],
+                "metric": "distinct_work_count",
+                "sort": "value_desc",
+                "highestValue": max(values) if values else None,
+                "lowestDisplayedValue": min(values) if values else None,
+                "selection": selection,
+            },
+            adaptation=resolved_request.adaptation,
+            revision_available=revision_index < MAX_EVALUATION_REVISIONS,
+        )
+        executions.extend(evaluation.executions)
+        if evaluation.verdict == "pass":
+            break
+        if evaluation.verdict == "fail" or not evaluation.revision_instruction:
+            raise evaluation_error(evaluation)
+        tool_id, limit, planner_executions = revise_child_plan(
+            prompt,
+            resolved_request.intent,
+            evaluation.revision_instruction,
+        )
+        executions.extend(planner_executions)
+    else:
+        raise RuntimeError("The bounded Child revision loop did not finish")
+
     return create_child_analysis(
         root_artifact_id,
-        resolved_request.tool_id,
+        tool_id,
         selection,
-        limit=resolved_request.limit,
-        executions=resolved_request.executions,
+        limit=limit,
+        executions=executions,
         adaptation_notice=resolved_request.adaptation,
     )
 

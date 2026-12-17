@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .agent_runtime import AgentExecution, AgentOutputError, run_agent
 from .query_builder import PublicationCountPlan
@@ -7,10 +7,13 @@ from .query_builder import PublicationCountPlan
 
 ROOT_INTENT = "publication_count_by_year"
 CHILD_INTENTS = {"author_productivity", "research_fields"}
+MAX_OUTPUT_REPAIRS = 1
+MAX_EVALUATION_REVISIONS = 1
 
 
 @dataclass(frozen=True)
 class ResolvedRootRequest:
+    intent: Dict[str, Any]
     plan: PublicationCountPlan
     adaptation: Optional[str]
     executions: List[AgentExecution]
@@ -18,9 +21,18 @@ class ResolvedRootRequest:
 
 @dataclass(frozen=True)
 class ResolvedChildRequest:
+    intent: Dict[str, Any]
     tool_id: str
     limit: int
     adaptation: Optional[str]
+    executions: List[AgentExecution]
+
+
+@dataclass(frozen=True)
+class EvaluationOutcome:
+    verdict: str
+    issues: List[str]
+    revision_instruction: Optional[str]
     executions: List[AgentExecution]
 
 
@@ -89,7 +101,7 @@ def _validate_root_plan(
 def _validate_child_plan(
     output: Dict[str, Any],
     intent: Dict[str, Any],
-) -> tuple[str, int]:
+) -> Tuple[str, int]:
     expected = {
         "planType": "child",
         "toolId": intent["analysisKind"],
@@ -101,21 +113,91 @@ def _validate_child_plan(
     return str(output["toolId"]), int(output["limit"])
 
 
+def root_plan_payload(plan: PublicationCountPlan) -> Dict[str, Any]:
+    return {
+        "planType": "root",
+        "dimension": plan.dimension,
+        "metric": plan.metric,
+        "chartType": "line",
+        "fromYear": plan.from_year,
+        "toYear": plan.to_year,
+    }
+
+
+def child_plan_payload(tool_id: str, limit: int) -> Dict[str, Any]:
+    return {
+        "planType": "child",
+        "toolId": tool_id,
+        "chartType": "bar",
+        "limit": limit,
+    }
+
+
+def _run_root_planner(
+    prompt: str,
+    intent: Dict[str, Any],
+    feedback: Optional[str] = None,
+) -> Tuple[PublicationCountPlan, List[AgentExecution]]:
+    executions: List[AgentExecution] = []
+    repair_feedback = feedback
+    for attempt in range(MAX_OUTPUT_REPAIRS + 1):
+        payload: Dict[str, Any] = {
+            "requestKind": "root",
+            "originalQuestion": prompt,
+            "validatedIntent": intent,
+        }
+        if repair_feedback:
+            payload["validationFeedback"] = repair_feedback
+        execution = run_agent("academic-planner", payload)
+        executions.append(execution)
+        try:
+            return _validate_root_plan(execution.output, intent), executions
+        except AgentOutputError as error:
+            if attempt >= MAX_OUTPUT_REPAIRS:
+                raise
+            repair_feedback = str(error)
+    raise AgentOutputError("Planner Agent could not produce a valid Root plan")
+
+
+def _run_child_planner(
+    prompt: str,
+    intent: Dict[str, Any],
+    feedback: Optional[str] = None,
+) -> Tuple[str, int, List[AgentExecution]]:
+    executions: List[AgentExecution] = []
+    repair_feedback = feedback
+    for attempt in range(MAX_OUTPUT_REPAIRS + 1):
+        payload: Dict[str, Any] = {
+            "requestKind": "child",
+            "originalQuestion": prompt,
+            "validatedIntent": intent,
+        }
+        if repair_feedback:
+            payload["validationFeedback"] = repair_feedback
+        execution = run_agent("academic-planner", payload)
+        executions.append(execution)
+        try:
+            tool_id, limit = _validate_child_plan(execution.output, intent)
+            return tool_id, limit, executions
+        except AgentOutputError as error:
+            if attempt >= MAX_OUTPUT_REPAIRS:
+                raise
+            repair_feedback = str(error)
+    raise AgentOutputError("Planner Agent could not produce a valid Child plan")
+
+
 def resolve_root_request(prompt: str) -> ResolvedRootRequest:
     intent_execution = run_agent(
         "academic-intent",
         {"requestKind": "root", "question": prompt},
     )
     intent = _validate_intent(intent_execution.output, "root")
-    planner_execution = run_agent(
-        "academic-planner",
-        {"requestKind": "root", "validatedIntent": intent},
-    )
-    plan = _validate_root_plan(planner_execution.output, intent)
+    plan, planner_executions = _run_root_planner(prompt, intent)
     return ResolvedRootRequest(
+        intent=intent,
         plan=plan,
         adaptation=intent["adaptation"],
-        executions=[intent_execution, planner_execution],
+        executions=[intent_execution, *planner_executions],
     )
 
 
@@ -125,17 +207,193 @@ def resolve_child_request(prompt: str) -> ResolvedChildRequest:
         {"requestKind": "child", "question": prompt},
     )
     intent = _validate_intent(intent_execution.output, "child")
-    planner_execution = run_agent(
-        "academic-planner",
-        {"requestKind": "child", "validatedIntent": intent},
-    )
-    tool_id, limit = _validate_child_plan(planner_execution.output, intent)
+    tool_id, limit, planner_executions = _run_child_planner(prompt, intent)
     return ResolvedChildRequest(
+        intent=intent,
         tool_id=tool_id,
         limit=limit,
         adaptation=intent["adaptation"],
-        executions=[intent_execution, planner_execution],
+        executions=[intent_execution, *planner_executions],
     )
+
+
+def revise_root_plan(
+    prompt: str,
+    intent: Dict[str, Any],
+    feedback: str,
+) -> Tuple[PublicationCountPlan, List[AgentExecution]]:
+    return _run_root_planner(prompt, intent, feedback)
+
+
+def revise_child_plan(
+    prompt: str,
+    intent: Dict[str, Any],
+    feedback: str,
+) -> Tuple[str, int, List[AgentExecution]]:
+    return _run_child_planner(prompt, intent, feedback)
+
+
+def _validate_root_execution(
+    output: Dict[str, Any],
+    plan: PublicationCountPlan,
+) -> None:
+    expected = {
+        "executionTool": "publication_count_by_year",
+        "parameters": {
+            "fromYear": plan.from_year,
+            "toYear": plan.to_year,
+        },
+    }
+    if output != expected:
+        raise AgentOutputError("Executor Agent returned an invalid Root command")
+
+
+def _validate_child_execution(
+    output: Dict[str, Any],
+    tool_id: str,
+    limit: int,
+) -> None:
+    expected = {
+        "executionTool": tool_id,
+        "parameters": {"limit": limit},
+    }
+    if output != expected:
+        raise AgentOutputError("Executor Agent returned an invalid Child command")
+
+
+def authorize_root_execution(
+    plan: PublicationCountPlan,
+) -> List[AgentExecution]:
+    executions: List[AgentExecution] = []
+    feedback: Optional[str] = None
+    for attempt in range(MAX_OUTPUT_REPAIRS + 1):
+        payload: Dict[str, Any] = {
+            "requestKind": "root",
+            "validatedPlan": root_plan_payload(plan),
+        }
+        if feedback:
+            payload["validationFeedback"] = feedback
+        execution = run_agent("academic-executor", payload)
+        executions.append(execution)
+        try:
+            _validate_root_execution(execution.output, plan)
+            return executions
+        except AgentOutputError as error:
+            if attempt >= MAX_OUTPUT_REPAIRS:
+                raise
+            feedback = str(error)
+    raise AgentOutputError("Executor Agent could not authorize the Root plan")
+
+
+def authorize_child_execution(
+    tool_id: str,
+    limit: int,
+) -> List[AgentExecution]:
+    executions: List[AgentExecution] = []
+    feedback: Optional[str] = None
+    for attempt in range(MAX_OUTPUT_REPAIRS + 1):
+        payload: Dict[str, Any] = {
+            "requestKind": "child",
+            "validatedPlan": child_plan_payload(tool_id, limit),
+        }
+        if feedback:
+            payload["validationFeedback"] = feedback
+        execution = run_agent("academic-executor", payload)
+        executions.append(execution)
+        try:
+            _validate_child_execution(execution.output, tool_id, limit)
+            return executions
+        except AgentOutputError as error:
+            if attempt >= MAX_OUTPUT_REPAIRS:
+                raise
+            feedback = str(error)
+    raise AgentOutputError("Executor Agent could not authorize the Child plan")
+
+
+def _validate_evaluation(output: Dict[str, Any]) -> Tuple[str, List[str], Optional[str]]:
+    if set(output) != {"verdict", "issues", "revisionInstruction"}:
+        raise AgentOutputError("Evaluator Agent returned an invalid schema")
+    verdict = output["verdict"]
+    issues = output["issues"]
+    revision_instruction = output["revisionInstruction"]
+    if verdict not in {"pass", "revise", "fail"}:
+        raise AgentOutputError("Evaluator Agent returned an invalid verdict")
+    if not isinstance(issues, list) or not all(
+        isinstance(issue, str) and issue.strip() for issue in issues
+    ):
+        raise AgentOutputError("Evaluator issues must be an array of text")
+    if revision_instruction is not None and not isinstance(
+        revision_instruction, str
+    ):
+        raise AgentOutputError("Evaluator revisionInstruction must be text or null")
+    if verdict == "pass" and (issues or revision_instruction is not None):
+        raise AgentOutputError("A passing evaluation cannot contain issues")
+    if verdict == "revise" and (
+        not issues
+        or not isinstance(revision_instruction, str)
+        or not revision_instruction.strip()
+    ):
+        raise AgentOutputError("A revision requires issues and an instruction")
+    if verdict == "fail" and (not issues or revision_instruction is not None):
+        raise AgentOutputError("A failed evaluation requires issues only")
+    return verdict, issues, revision_instruction
+
+
+def evaluate_creation(
+    *,
+    prompt: str,
+    request_kind: str,
+    intent: Dict[str, Any],
+    plan: Dict[str, Any],
+    execution_command: Dict[str, Any],
+    result_summary: Dict[str, Any],
+    adaptation: Optional[str],
+    revision_available: bool,
+) -> EvaluationOutcome:
+    executions: List[AgentExecution] = []
+    feedback: Optional[str] = None
+    for attempt in range(MAX_OUTPUT_REPAIRS + 1):
+        payload: Dict[str, Any] = {
+            "requestKind": request_kind,
+            "originalQuestion": prompt,
+            "disclosedAdaptation": adaptation,
+            "validatedIntent": intent,
+            "validatedPlan": plan,
+            "executionCommand": execution_command,
+            "resultSummary": result_summary,
+            "revisionAvailable": revision_available,
+        }
+        if feedback:
+            payload["validationFeedback"] = feedback
+        execution = run_agent("academic-evaluator", payload)
+        executions.append(execution)
+        try:
+            verdict, issues, revision_instruction = _validate_evaluation(
+                execution.output
+            )
+            if verdict == "revise" and not revision_available:
+                return EvaluationOutcome(
+                    verdict="fail",
+                    issues=[*issues, "The bounded revision limit was reached"],
+                    revision_instruction=None,
+                    executions=executions,
+                )
+            return EvaluationOutcome(
+                verdict=verdict,
+                issues=issues,
+                revision_instruction=revision_instruction,
+                executions=executions,
+            )
+        except AgentOutputError as error:
+            if attempt >= MAX_OUTPUT_REPAIRS:
+                raise
+            feedback = str(error)
+    raise AgentOutputError("Evaluator Agent could not validate the artifact")
+
+
+def evaluation_error(outcome: EvaluationOutcome) -> ValueError:
+    detail = "; ".join(outcome.issues) or "The analytical result was rejected"
+    return ValueError(f"Evaluation rejected the analysis: {detail}")
 
 
 def agent_diagnostics(executions: List[AgentExecution]) -> Dict[str, Any]:
