@@ -1,20 +1,22 @@
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .agent_runtime import AgentExecution, AgentOutputError, run_agent
-from .query_builder import PublicationCountPlan
+from .query_builder import CategoryRootPlan, PublicationCountPlan
 
 
-ROOT_INTENT = "publication_count_by_year"
-CHILD_INTENTS = {"author_productivity", "research_fields"}
+ROOT_INTENTS = {"publication_count_by_year", "research_fields"}
+CHILD_INTENTS = {"author_productivity", "research_fields", "citation_impact"}
+SUPPORTED_LIMITS = {3, 5, 10, 20}
 MAX_OUTPUT_REPAIRS = 1
 MAX_EVALUATION_REVISIONS = 1
+RootPlan = Union[PublicationCountPlan, CategoryRootPlan]
 
 
 @dataclass(frozen=True)
 class ResolvedRootRequest:
     intent: Dict[str, Any]
-    plan: PublicationCountPlan
+    plan: RootPlan
     adaptation: Optional[str]
     executions: List[AgentExecution]
 
@@ -45,6 +47,7 @@ def _validate_intent(
         "analysisKind",
         "fromYear",
         "toYear",
+        "limit",
         "adaptation",
     }
     if set(output) != expected_keys:
@@ -62,7 +65,7 @@ def _validate_intent(
 
     analysis_kind = output["analysisKind"]
     if request_kind == "root":
-        if analysis_kind != ROOT_INTENT:
+        if analysis_kind not in ROOT_INTENTS:
             raise AgentOutputError("Intent is not supported for a Root analysis")
         from_year = output["fromYear"]
         to_year = output["toYear"]
@@ -70,28 +73,79 @@ def _validate_intent(
             raise AgentOutputError("Root intent requires integer year bounds")
         if from_year < 2020 or to_year > 2025 or from_year > to_year:
             raise AgentOutputError("Root year bounds must be inside 2020-2025")
+        if analysis_kind == "publication_count_by_year":
+            if output["limit"] is not None:
+                raise AgentOutputError("A line Root cannot define a result limit")
+        elif output["limit"] not in SUPPORTED_LIMITS:
+            raise AgentOutputError("Categorical Root limit is not supported")
     else:
         if analysis_kind not in CHILD_INTENTS:
             raise AgentOutputError("Intent is not supported for a Child analysis")
         if output["fromYear"] is not None or output["toYear"] is not None:
             raise AgentOutputError("Child intent cannot define selection years")
+        if output["limit"] not in SUPPORTED_LIMITS:
+            raise AgentOutputError("Child result limit is not supported")
     return output
+
+
+def _run_intent(
+    request_kind: str,
+    prompt: str,
+) -> Tuple[Dict[str, Any], List[AgentExecution]]:
+    executions: List[AgentExecution] = []
+    feedback: Optional[str] = None
+    for attempt in range(MAX_OUTPUT_REPAIRS + 1):
+        payload: Dict[str, Any] = {
+            "requestKind": request_kind,
+            "question": prompt,
+        }
+        if feedback:
+            payload["validationFeedback"] = feedback
+        execution = run_agent("academic-intent", payload)
+        executions.append(execution)
+        try:
+            return _validate_intent(execution.output, request_kind), executions
+        except AgentOutputError as error:
+            if attempt >= MAX_OUTPUT_REPAIRS:
+                raise
+            feedback = str(error)
+    raise AgentOutputError("Intent Agent could not produce a valid intent")
 
 
 def _validate_root_plan(
     output: Dict[str, Any],
     intent: Dict[str, Any],
-) -> PublicationCountPlan:
-    expected = {
-        "planType": "root",
-        "dimension": "publication_year",
-        "metric": "distinct_work_count",
-        "chartType": "line",
-        "fromYear": intent["fromYear"],
-        "toYear": intent["toYear"],
-    }
+) -> RootPlan:
+    if intent["analysisKind"] == "publication_count_by_year":
+        expected = {
+            "planType": "root",
+            "toolId": "publication_count_by_year",
+            "dimension": "publication_year",
+            "metric": "distinct_work_count",
+            "chartType": "line",
+            "fromYear": intent["fromYear"],
+            "toYear": intent["toYear"],
+            "limit": None,
+        }
+    else:
+        expected = {
+            "planType": "root",
+            "toolId": "research_fields",
+            "dimension": "research_field",
+            "metric": "distinct_work_count",
+            "chartType": "bar",
+            "fromYear": intent["fromYear"],
+            "toYear": intent["toYear"],
+            "limit": intent["limit"],
+        }
     if output != expected:
         raise AgentOutputError("Planner Agent returned an invalid Root plan")
+    if output["toolId"] == "research_fields":
+        return CategoryRootPlan(
+            from_year=int(output["fromYear"]),
+            to_year=int(output["toYear"]),
+            limit=int(output["limit"]),
+        )
     return PublicationCountPlan(
         from_year=int(output["fromYear"]),
         to_year=int(output["toYear"]),
@@ -106,21 +160,34 @@ def _validate_child_plan(
         "planType": "child",
         "toolId": intent["analysisKind"],
         "chartType": "bar",
-        "limit": 10,
+        "limit": intent["limit"],
     }
     if output != expected:
         raise AgentOutputError("Planner Agent returned an invalid Child plan")
     return str(output["toolId"]), int(output["limit"])
 
 
-def root_plan_payload(plan: PublicationCountPlan) -> Dict[str, Any]:
+def root_plan_payload(plan: RootPlan) -> Dict[str, Any]:
+    if isinstance(plan, CategoryRootPlan):
+        return {
+            "planType": "root",
+            "toolId": plan.tool_id,
+            "dimension": plan.dimension,
+            "metric": plan.metric,
+            "chartType": "bar",
+            "fromYear": plan.from_year,
+            "toYear": plan.to_year,
+            "limit": plan.limit,
+        }
     return {
         "planType": "root",
+        "toolId": "publication_count_by_year",
         "dimension": plan.dimension,
         "metric": plan.metric,
         "chartType": "line",
         "fromYear": plan.from_year,
         "toYear": plan.to_year,
+        "limit": None,
     }
 
 
@@ -137,7 +204,7 @@ def _run_root_planner(
     prompt: str,
     intent: Dict[str, Any],
     feedback: Optional[str] = None,
-) -> Tuple[PublicationCountPlan, List[AgentExecution]]:
+) -> Tuple[RootPlan, List[AgentExecution]]:
     executions: List[AgentExecution] = []
     repair_feedback = feedback
     for attempt in range(MAX_OUTPUT_REPAIRS + 1):
@@ -187,33 +254,25 @@ def _run_child_planner(
 
 
 def resolve_root_request(prompt: str) -> ResolvedRootRequest:
-    intent_execution = run_agent(
-        "academic-intent",
-        {"requestKind": "root", "question": prompt},
-    )
-    intent = _validate_intent(intent_execution.output, "root")
+    intent, intent_executions = _run_intent("root", prompt)
     plan, planner_executions = _run_root_planner(prompt, intent)
     return ResolvedRootRequest(
         intent=intent,
         plan=plan,
         adaptation=intent["adaptation"],
-        executions=[intent_execution, *planner_executions],
+        executions=[*intent_executions, *planner_executions],
     )
 
 
 def resolve_child_request(prompt: str) -> ResolvedChildRequest:
-    intent_execution = run_agent(
-        "academic-intent",
-        {"requestKind": "child", "question": prompt},
-    )
-    intent = _validate_intent(intent_execution.output, "child")
+    intent, intent_executions = _run_intent("child", prompt)
     tool_id, limit, planner_executions = _run_child_planner(prompt, intent)
     return ResolvedChildRequest(
         intent=intent,
         tool_id=tool_id,
         limit=limit,
         adaptation=intent["adaptation"],
-        executions=[intent_execution, *planner_executions],
+        executions=[*intent_executions, *planner_executions],
     )
 
 
@@ -221,7 +280,7 @@ def revise_root_plan(
     prompt: str,
     intent: Dict[str, Any],
     feedback: str,
-) -> Tuple[PublicationCountPlan, List[AgentExecution]]:
+) -> Tuple[RootPlan, List[AgentExecution]]:
     return _run_root_planner(prompt, intent, feedback)
 
 
@@ -235,15 +294,25 @@ def revise_child_plan(
 
 def _validate_root_execution(
     output: Dict[str, Any],
-    plan: PublicationCountPlan,
+    plan: RootPlan,
 ) -> None:
-    expected = {
-        "executionTool": "publication_count_by_year",
-        "parameters": {
-            "fromYear": plan.from_year,
-            "toYear": plan.to_year,
-        },
-    }
+    if isinstance(plan, CategoryRootPlan):
+        expected = {
+            "executionTool": "research_fields",
+            "parameters": {
+                "fromYear": plan.from_year,
+                "toYear": plan.to_year,
+                "limit": plan.limit,
+            },
+        }
+    else:
+        expected = {
+            "executionTool": "publication_count_by_year",
+            "parameters": {
+                "fromYear": plan.from_year,
+                "toYear": plan.to_year,
+            },
+        }
     if output != expected:
         raise AgentOutputError("Executor Agent returned an invalid Root command")
 
@@ -262,7 +331,7 @@ def _validate_child_execution(
 
 
 def authorize_root_execution(
-    plan: PublicationCountPlan,
+    plan: RootPlan,
 ) -> List[AgentExecution]:
     executions: List[AgentExecution] = []
     feedback: Optional[str] = None

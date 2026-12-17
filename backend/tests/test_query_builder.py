@@ -2,8 +2,10 @@ import unittest
 from unittest.mock import patch
 
 from backend.analysis_service import (
+    normalize_selection,
     replace_linked_selection,
     selection_bounds,
+    validate_root_linked_selection,
     validate_root_selection,
 )
 from backend.agent_runtime import (
@@ -13,6 +15,7 @@ from backend.agent_runtime import (
 )
 from backend.agent_service import (
     _run_child_planner,
+    _run_intent,
     _validate_child_execution,
     _validate_evaluation,
     _validate_child_plan,
@@ -22,8 +25,10 @@ from backend.agent_service import (
 )
 from backend.prepare_analysis_data import is_fsu_affiliated
 from backend.query_builder import (
+    CategoryRootPlan,
     ChildAnalysisPlan,
     PublicationCountPlan,
+    build_category_root_query,
     build_child_analysis_query,
     build_publication_count_query,
 )
@@ -118,6 +123,63 @@ class QueryBuilderTest(unittest.TestCase):
         self.assertIn("publication_year BETWEEN %s AND %s", sql)
         self.assertEqual(parameters, [2020, 2025])
 
+    def test_category_root_query_has_top_n_and_canonical_keys(self) -> None:
+        sql, parameters = build_category_root_query(
+            CategoryRootPlan(limit=3)
+        )
+
+        self.assertIn("field.openalex_id AS category_key", sql)
+        self.assertIn("COUNT(DISTINCT work.openalex_id)", sql)
+        self.assertIn("ORDER BY value DESC, label ASC", sql)
+        self.assertIn("LIMIT 3", sql)
+        self.assertEqual(parameters, [2020, 2025])
+
+    def test_category_selection_is_validated_against_root_domain(self) -> None:
+        root_plan = {
+            "chartType": "bar",
+            "categoryDomain": [
+                {"key": "F1", "label": "Field 1"},
+                {"key": "F2", "label": "Field 2"},
+            ],
+        }
+        selection = normalize_selection({"categoryKeys": ["F2", "F1", "F2"]})
+        self.assertEqual(selection, {"categoryKeys": ["F2", "F1"]})
+        validate_root_linked_selection(root_plan, selection)
+        with self.assertRaises(ValueError):
+            validate_root_linked_selection(
+                root_plan,
+                {"categoryKeys": ["outside"]},
+            )
+
+    def test_child_query_filters_category_marks_not_aggregate_values(self) -> None:
+        sql, parameters = build_child_analysis_query(
+            ChildAnalysisPlan(
+                tool_id="author_productivity",
+                root_artifact_id="root-id",
+                category_keys=("F1", "F2"),
+                limit=3,
+            )
+        )
+
+        self.assertIn("scope.mark_key IN (%s, %s)", sql)
+        self.assertNotIn("value BETWEEN", sql)
+        self.assertEqual(parameters, ["root-id", "F1", "F2"])
+
+    def test_citation_child_ranks_works_inside_root_scope(self) -> None:
+        sql, parameters = build_child_analysis_query(
+            ChildAnalysisPlan(
+                tool_id="citation_impact",
+                root_artifact_id="root-id",
+                category_keys=("F1",),
+                limit=5,
+            )
+        )
+
+        self.assertIn("work.cited_by_count AS value", sql)
+        self.assertIn("scope.mark_key IN (%s)", sql)
+        self.assertIn("ORDER BY value DESC", sql)
+        self.assertEqual(parameters, ["root-id", "F1"])
+
     def test_validated_agent_outputs_create_only_allowlisted_plans(self) -> None:
         root_intent = _validate_intent(
             {
@@ -125,6 +187,7 @@ class QueryBuilderTest(unittest.TestCase):
                 "analysisKind": "publication_count_by_year",
                 "fromYear": 2021,
                 "toYear": 2024,
+                "limit": None,
                 "adaptation": None,
             },
             "root",
@@ -132,16 +195,45 @@ class QueryBuilderTest(unittest.TestCase):
         root_plan = _validate_root_plan(
             {
                 "planType": "root",
+                "toolId": "publication_count_by_year",
                 "dimension": "publication_year",
                 "metric": "distinct_work_count",
                 "chartType": "line",
                 "fromYear": 2021,
                 "toYear": 2024,
+                "limit": None,
             },
             root_intent,
         )
         self.assertEqual(root_plan.from_year, 2021)
         self.assertEqual(root_plan.to_year, 2024)
+
+        category_intent = _validate_intent(
+            {
+                "status": "supported",
+                "analysisKind": "research_fields",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": 3,
+                "adaptation": None,
+            },
+            "root",
+        )
+        category_plan = _validate_root_plan(
+            {
+                "planType": "root",
+                "toolId": "research_fields",
+                "dimension": "research_field",
+                "metric": "distinct_work_count",
+                "chartType": "bar",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": 3,
+            },
+            category_intent,
+        )
+        self.assertIsInstance(category_plan, CategoryRootPlan)
+        self.assertEqual(category_plan.limit, 3)
 
         child_intent = _validate_intent(
             {
@@ -149,6 +241,7 @@ class QueryBuilderTest(unittest.TestCase):
                 "analysisKind": "research_fields",
                 "fromYear": None,
                 "toYear": None,
+                "limit": 10,
                 "adaptation": None,
             },
             "child",
@@ -172,6 +265,7 @@ class QueryBuilderTest(unittest.TestCase):
             "analysisKind": "author_productivity",
             "fromYear": None,
             "toYear": None,
+            "limit": 10,
             "adaptation": None,
         }
         with self.assertRaises(AgentOutputError):
@@ -240,6 +334,7 @@ class QueryBuilderTest(unittest.TestCase):
             "analysisKind": "author_productivity",
             "fromYear": None,
             "toYear": None,
+            "limit": 10,
             "adaptation": None,
         }
         invalid = self.agent_execution(
@@ -264,6 +359,41 @@ class QueryBuilderTest(unittest.TestCase):
                 intent,
             )
         self.assertEqual((tool_id, limit), ("author_productivity", 10))
+        self.assertEqual(len(executions), 2)
+        self.assertEqual(mocked_run.call_count, 2)
+
+    def test_intent_schema_failure_gets_one_bounded_repair(self) -> None:
+        invalid = self.agent_execution(
+            "academic-intent",
+            {
+                "status": "ok",
+                "analysisKind": "research_fields",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": 3,
+                "adaptation": None,
+            },
+        )
+        valid = self.agent_execution(
+            "academic-intent",
+            {
+                "status": "supported",
+                "analysisKind": "research_fields",
+                "fromYear": 2020,
+                "toYear": 2025,
+                "limit": 3,
+                "adaptation": None,
+            },
+        )
+        with patch(
+            "backend.agent_service.run_agent",
+            side_effect=[invalid, valid],
+        ) as mocked_run:
+            intent, executions = _run_intent(
+                "root",
+                "top three research fields",
+            )
+        self.assertEqual(intent["limit"], 3)
         self.assertEqual(len(executions), 2)
         self.assertEqual(mocked_run.call_count, 2)
 

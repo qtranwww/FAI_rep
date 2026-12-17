@@ -5,6 +5,7 @@ import {
 } from '@reduxjs/toolkit'
 import type {
   AnalysisArtifact,
+  AnalysisSelection,
   AnalysisToolId,
   ChildAnalysisResponse,
   EffectiveParameters,
@@ -13,7 +14,6 @@ import type {
   PointerPosition,
   Position,
   RootAnalysisResponse,
-  YearSelection,
 } from './types'
 
 export const createRootAnalysis = createAsyncThunk<
@@ -44,7 +44,7 @@ export const createRootAnalysis = createAsyncThunk<
 interface ToolRequest {
   rootArtifactId: string
   toolId: AnalysisToolId
-  selection: YearSelection | null
+  selection: AnalysisSelection | null
 }
 
 export const runAnalysisTool = createAsyncThunk<
@@ -75,7 +75,7 @@ export const runAnalysisTool = createAsyncThunk<
 interface ChildRequest {
   rootArtifactId: string
   prompt: string
-  selection: YearSelection | null
+  selection: AnalysisSelection | null
 }
 
 export const createChildAnalysis = createAsyncThunk<
@@ -105,7 +105,7 @@ export const createChildAnalysis = createAsyncThunk<
 
 interface FilterRequest {
   rootArtifactId: string
-  selection: YearSelection
+  selection: AnalysisSelection
 }
 
 export const applyFiltering = createAsyncThunk<
@@ -137,8 +137,8 @@ interface WorkspaceState {
   prompt: string
   root: AnalysisArtifact | null
   children: AnalysisArtifact[]
-  currentSelection: YearSelection | null
-  lastAppliedFilter: YearSelection | null
+  currentSelection: AnalysisSelection | null
+  lastAppliedFilter: AnalysisSelection | null
   effectiveParameters: Record<string, EffectiveParameters>
   selectionAnchor: PointerPosition | null
   history: HistoryEntry[]
@@ -172,6 +172,14 @@ function addHistory(
   state.nextHistoryId += 1
 }
 
+function selectionLabel(selection: AnalysisSelection | null): string {
+  if (!selection) return 'full Root Scope'
+  if ('categoryKeys' in selection) {
+    return `${selection.categoryKeys.length} categories`
+  }
+  return `${selection.startYear}-${selection.endYear}`
+}
+
 function getChildPosition(root: Position, childIndex: number): Position {
   const direction = childIndex % 4
   const ring = Math.floor(childIndex / 4) + 1
@@ -202,14 +210,14 @@ const workspaceSlice = createSlice({
       const child = state.children.find((artifact) => artifact.id === nodeId)
       if (child) child.position = position
     },
-    setCurrentSelection(state, action: PayloadAction<YearSelection | null>) {
+    setCurrentSelection(state, action: PayloadAction<AnalysisSelection | null>) {
       state.currentSelection = action.payload
       if (action.payload === null) state.selectionAnchor = null
     },
     completeSelection(
       state,
       action: PayloadAction<{
-        selection: YearSelection | null
+        selection: AnalysisSelection | null
         anchor: PointerPosition
       }>,
     ) {
@@ -269,9 +277,7 @@ const workspaceSlice = createSlice({
           action.meta.arg.toolId === 'author_productivity'
             ? 'Authors'
             : 'Research fields'
-        const scope = action.meta.arg.selection
-          ? `${action.meta.arg.selection.startYear}-${action.meta.arg.selection.endYear}`
-          : 'full Root Scope'
+        const scope = selectionLabel(action.meta.arg.selection)
         addHistory(state, 'question', `Tool Test: ${label} / ${scope}`)
       })
       .addCase(runAnalysisTool.fulfilled, (state, action) => {
@@ -350,8 +356,11 @@ const workspaceSlice = createSlice({
         if (state.filterStatus === 'loading') return
         state.filterStatus = 'loading'
         state.selectionAnchor = null
-        const { startYear, endYear } = action.meta.arg.selection
-        addHistory(state, 'question', `Filtering: ${startYear}-${endYear}`)
+        addHistory(
+          state,
+          'question',
+          `Filtering: ${selectionLabel(action.meta.arg.selection)}`,
+        )
       })
       .addCase(applyFiltering.fulfilled, (state, action) => {
         const updates = new Map(

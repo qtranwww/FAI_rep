@@ -16,10 +16,10 @@ import {
 } from '../features/workspace/workspaceSlice'
 import type {
   AnalysisArtifact,
+  AnalysisSelection,
   CategoryDatum,
   PointerPosition,
   PublicationDatum,
-  YearSelection,
 } from '../features/workspace/types'
 import { VegaBarChart } from './VegaBarChart'
 import { VegaLineChart } from './VegaLineChart'
@@ -40,11 +40,11 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
     toolStatus,
   } = useAppSelector((state) => state.workspace)
   const handleSelectionChange = useCallback(
-    (selection: YearSelection | null) => dispatch(setCurrentSelection(selection)),
+    (selection: AnalysisSelection | null) => dispatch(setCurrentSelection(selection)),
     [dispatch],
   )
   const handleSelectionComplete = useCallback(
-    (selection: YearSelection | null, anchor: PointerPosition) =>
+    (selection: AnalysisSelection | null, anchor: PointerPosition) =>
       dispatch(completeSelection({ selection, anchor })),
     [dispatch],
   )
@@ -58,9 +58,14 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   )
 
   const selectionKey = currentSelection
-    ? `${currentSelection.startYear}-${currentSelection.endYear}`
+    ? JSON.stringify(currentSelection)
     : null
   const askOpen = selectionKey !== null && askSelectionKey === selectionKey
+  const selectionLabel = currentSelection
+    ? 'categoryKeys' in currentSelection
+      ? `${currentSelection.categoryKeys.length} categories`
+      : `${currentSelection.startYear}-${currentSelection.endYear}`
+    : ''
 
   function submitSelectedQuestion(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -125,7 +130,13 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
                 onSelectionComplete={handleSelectionComplete}
               />
             ) : (
-              <VegaBarChart data={artifact.data as CategoryDatum[]} />
+              <VegaBarChart
+                data={artifact.data as CategoryDatum[]}
+                selectionEnabled={artifact.kind === 'root'}
+                onSelectionChange={handleSelectionChange}
+                onSelectionStart={handleSelectionStart}
+                onSelectionComplete={handleSelectionComplete}
+              />
             )}
           </div>
           <details className="analysis-details nodrag nowheel nopan">
@@ -186,7 +197,7 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
                   zIndex: 3000,
                 }}
               >
-                <span>{currentSelection.startYear}-{currentSelection.endYear}</span>
+                <span>{selectionLabel}</span>
                 <textarea
                   autoFocus
                   aria-label="Ask question"

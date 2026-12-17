@@ -19,6 +19,12 @@ export interface YearSelection {
   endYear: number
 }
 
+export interface CategorySelection {
+  categoryKeys: string[]
+}
+
+export type AnalysisSelection = YearSelection | CategorySelection
+
 export interface PointerPosition {
   x: number
   y: number
@@ -31,12 +37,13 @@ export interface AnalysisPlan {
   metric: string
   chartType: 'line' | 'bar'
   fixedPredicates: Array<Record<string, unknown>>
-  linkedDimension: 'publication_year' | null
-  linkedSelection?: YearSelection | null
+  linkedDimension: 'publication_year' | 'research_field' | null
+  linkedSelection?: AnalysisSelection | null
   sort?: string
   limit?: number
   fieldConvention?: string | null
   populationConvention?: string
+  categoryDomain?: Array<{ key: string; label: string }>
 }
 
 export interface AnalysisDiagnostics {
@@ -56,10 +63,13 @@ export interface AnalysisDiagnostics {
 }
 
 export interface EffectiveParameters {
-  linkedSelection: YearSelection | null
+  linkedSelection: AnalysisSelection | null
 }
 
-export type AnalysisToolId = 'author_productivity' | 'research_fields'
+export type AnalysisToolId =
+  | 'author_productivity'
+  | 'research_fields'
+  | 'citation_impact'
 
 export interface AnalysisArtifact {
   id: string
@@ -73,7 +83,7 @@ export interface AnalysisArtifact {
   plan: AnalysisPlan
   diagnostics: AnalysisDiagnostics
   position: Position
-  linkedSelection: YearSelection | null
+  linkedSelection: AnalysisSelection | null
   data: PublicationDatum[] | CategoryDatum[]
   provenance?: {
     provider: string
@@ -92,7 +102,7 @@ export interface RootAnalysisResponse {
   title: string
   description: string
   sourceLabel: string
-  data: PublicationDatum[]
+  data: PublicationDatum[] | CategoryDatum[]
   plan: AnalysisPlan
   diagnostics: AnalysisDiagnostics
   provenance: NonNullable<AnalysisArtifact['provenance']>
@@ -108,7 +118,7 @@ export interface ChildAnalysisResponse {
   sourceLabel: string
   data: CategoryDatum[]
   plan: AnalysisPlan
-  linkedSelection: YearSelection | null
+  linkedSelection: AnalysisSelection | null
   diagnostics: AnalysisDiagnostics
   adaptationNotice: string | null
 }
@@ -121,12 +131,12 @@ export interface FilteredChildResponse {
   sourceLabel: string
   data: CategoryDatum[]
   plan: AnalysisPlan
-  linkedSelection: YearSelection
+  linkedSelection: AnalysisSelection
   diagnostics: AnalysisDiagnostics
 }
 
 export interface FilterAnalysisResponse {
-  selection: YearSelection
+  selection: AnalysisSelection
   children: FilteredChildResponse[]
   diagnostics: {
     childCount: number
