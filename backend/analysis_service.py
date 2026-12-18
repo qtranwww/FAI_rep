@@ -14,8 +14,8 @@ from .agent_service import (
     evaluation_error,
     resolve_child_request,
     resolve_root_request,
-    revise_child_plan,
-    revise_root_plan,
+    revise_child_request,
+    revise_root_request,
     root_plan_payload,
 )
 from .db import connect, read_database_config
@@ -23,11 +23,13 @@ from .query_builder import (
     CategoryRootPlan,
     ChildAnalysisPlan,
     ProportionRootPlan,
+    RichRootPlan,
     ScatterRootPlan,
     build_category_root_query,
     build_child_analysis_query,
     build_publication_count_query,
     build_proportion_root_query,
+    build_rich_root_query,
     build_scatter_root_query,
 )
 
@@ -43,6 +45,14 @@ TOOL_METADATA = {
         "description": (
             "Top authors with an FSU affiliation on the publication, "
             "ranked by distinct works in scope."
+        ),
+        "dimension": "author",
+    },
+    "author_citation_impact": {
+        "title": "FSU authors by total citations",
+        "description": (
+            "FSU-affiliated authors ranked by the sum of snapshot OpenAlex "
+            "cited-by counts across their distinct works in scope."
         ),
         "dimension": "author",
     },
@@ -66,7 +76,72 @@ TOOL_METADATA = {
         "description": "Publications partitioned by OpenAlex open-access status.",
         "dimension": "open_access_status",
     },
+    "average_citations_by_field": {
+        "title": "Average citations by research field",
+        "description": (
+            "Primary research fields ranked by the average OpenAlex "
+            "cited-by count of distinct publications in scope."
+        ),
+        "dimension": "research_field",
+    },
+    "publication_growth": {
+        "title": "Publication growth by year",
+        "description": (
+            "Year-over-year percentage change in distinct publication count."
+        ),
+        "dimension": "publication_year",
+    },
+    "fsu_collaborators": {
+        "title": "FSU publication collaborators",
+        "description": (
+            "Non-FSU-affiliated coauthors ranked by distinct shared works "
+            "with an FSU-affiliated author at publication time."
+        ),
+        "dimension": "author",
+    },
+    "top_author_publications": {
+        "title": "Publications of the most productive FSU author",
+        "description": (
+            "Work-level publication year versus OpenAlex cited-by count for "
+            "the derived most productive FSU-affiliated author."
+        ),
+        "dimension": "publication_year,cited_by_count",
+    },
 }
+
+
+def tool_chart_type(tool_id: str) -> str:
+    if tool_id in {"publication_count_by_year", "publication_growth"}:
+        return "line"
+    if tool_id in {"citation_scatter", "top_author_publications"}:
+        return "scatter"
+    if tool_id == "open_access_breakdown":
+        return "donut"
+    return "bar"
+
+
+def tool_metric(tool_id: str) -> str:
+    if tool_id == "average_citations_by_field":
+        return "average_citation_count"
+    if tool_id == "publication_growth":
+        return "year_over_year_percent_change"
+    if tool_id == "citation_impact":
+        return "cited_by_count"
+    if tool_id in {"citation_scatter", "top_author_publications"}:
+        return "work_points"
+    if tool_id == "author_citation_impact":
+        return "total_citation_count"
+    return "distinct_work_count"
+
+
+def tool_value_display(tool_id: str) -> tuple[str, str]:
+    if tool_id == "average_citations_by_field":
+        return "Average citations", ".2f"
+    if tool_id == "publication_growth":
+        return "Growth (%)", ".2f"
+    if tool_id in {"citation_impact", "top_author_publications", "author_citation_impact"}:
+        return "Citations", ",d"
+    return "Distinct publications", ",d"
 
 
 def compact_sql(sql: str) -> str:
@@ -230,6 +305,8 @@ def replace_child_lineage(
     max_citations: Optional[int],
     selection_category_keys: Optional[List[str]],
     result_category_keys: List[str],
+    prompt_from_year: Optional[int] = None,
+    prompt_to_year: Optional[int] = None,
 ) -> None:
     cursor.execute(
         "DELETE FROM artifact_mark_membership WHERE artifact_id = %s",
@@ -253,8 +330,15 @@ def replace_child_lineage(
         )
         lineage_selection = f"AND scope.mark_key IN ({selection_placeholders})"
         lineage_parameters.extend(selection_category_keys)
+    if prompt_from_year is not None and prompt_to_year is not None:
+        lineage_selection += " AND work.publication_year BETWEEN %s AND %s"
+        lineage_parameters.extend([prompt_from_year, prompt_to_year])
 
-    if tool_id in {"citation_impact", "citation_scatter"}:
+    if tool_id in {
+        "citation_impact",
+        "citation_scatter",
+        "top_author_publications",
+    }:
         lineage_parameters.extend(result_category_keys)
         cursor.execute(
             f"""
@@ -271,7 +355,7 @@ def replace_child_lineage(
         )
         return
 
-    if tool_id == "publication_count_by_year":
+    if tool_id in {"publication_count_by_year", "publication_growth"}:
         lineage_parameters.extend(result_category_keys)
         cursor.execute(
             f"""
@@ -315,15 +399,25 @@ def replace_child_lineage(
         )
         return
 
-    relation_table = (
-        "work_authors" if tool_id == "author_productivity" else "work_primary_fields"
-    )
-    relation_key = "author_id" if tool_id == "author_productivity" else "field_id"
-    lineage_relationship = (
-        "AND relation.is_fsu_affiliated = TRUE"
-        if tool_id == "author_productivity"
-        else ""
-    )
+    author_tool = tool_id in {
+        "author_productivity",
+        "author_citation_impact",
+        "fsu_collaborators",
+    }
+    relation_table = "work_authors" if author_tool else "work_primary_fields"
+    relation_key = "author_id" if author_tool else "field_id"
+    lineage_relationship = ""
+    if tool_id in {"author_productivity", "author_citation_impact"}:
+        lineage_relationship = "AND relation.is_fsu_affiliated = TRUE"
+    elif tool_id == "fsu_collaborators":
+        lineage_relationship = """
+            AND relation.is_fsu_affiliated = FALSE
+            AND EXISTS (
+                SELECT 1 FROM work_authors fsu_relation
+                WHERE fsu_relation.work_id = scope.work_id
+                  AND fsu_relation.is_fsu_affiliated = TRUE
+            )
+        """
     lineage_parameters.extend(result_category_keys)
     cursor.execute(
         f"""
@@ -345,6 +439,8 @@ def replace_child_lineage(
 def create_root_analysis(prompt: str) -> Dict[str, Any]:
     resolved_request = resolve_root_request(prompt)
     plan = resolved_request.plan
+    intent = resolved_request.intent
+    adaptation = resolved_request.adaptation
     executions = list(resolved_request.executions)
     rows: List[Dict[str, Any]] = []
     provenance: Dict[str, Any]
@@ -354,6 +450,8 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         executions.extend(executor_executions)
         if isinstance(plan, CategoryRootPlan):
             sql, parameters = build_category_root_query(plan)
+        elif isinstance(plan, RichRootPlan):
+            sql, parameters = build_rich_root_query(plan)
         elif isinstance(plan, ProportionRootPlan):
             sql, parameters = build_proportion_root_query(plan)
         elif isinstance(plan, ScatterRootPlan):
@@ -365,6 +463,17 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             cursor = connection.cursor(dictionary=True)
             cursor.execute(sql, parameters)
             rows = cursor.fetchall()
+            rich_scope_count: Optional[int] = None
+            if isinstance(plan, RichRootPlan):
+                cursor.execute(
+                    """
+                    SELECT COUNT(DISTINCT openalex_id) AS work_count
+                    FROM works
+                    WHERE publication_year BETWEEN %s AND %s
+                    """,
+                    [plan.from_year, plan.to_year],
+                )
+                rich_scope_count = int(cursor.fetchone()["work_count"])
             cursor.execute(
                 """
                 SELECT provider, institution_id, institution_ror,
@@ -381,7 +490,9 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         if provenance is None:
             raise RuntimeError("No completed OpenAlex snapshot is available")
 
-        if isinstance(plan, ScatterRootPlan):
+        if isinstance(plan, RichRootPlan):
+            total_work_count = rich_scope_count or 0
+        elif isinstance(plan, ScatterRootPlan):
             total_work_count = len(rows)
         else:
             value_key = (
@@ -395,16 +506,25 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         result_columns = (
             ["category_key", "label", "value"]
             if isinstance(plan, (CategoryRootPlan, ProportionRootPlan))
+            or (
+                isinstance(plan, RichRootPlan)
+                and plan.tool_id
+                not in {"publication_growth", "top_author_publications"}
+            )
             else (
                 ["work_key", "label", "publication_year", "cited_by_count"]
                 if isinstance(plan, ScatterRootPlan)
+                or (
+                    isinstance(plan, RichRootPlan)
+                    and plan.tool_id == "top_author_publications"
+                )
                 else ["year", "publication_count"]
             )
         )
         evaluation = evaluate_creation(
             prompt=prompt,
             request_kind="root",
-            intent=resolved_request.intent,
+            intent=intent,
             plan=root_plan_payload(plan),
             execution_command=executor_executions[-1].output,
             result_summary={
@@ -415,8 +535,16 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                 "sort": (
                     "partition_order"
                     if isinstance(plan, ProportionRootPlan)
-                    else "value_desc"
+                    else f"value_{plan.sort_direction}"
                     if isinstance(plan, CategoryRootPlan)
+                    else (
+                        "work_grain"
+                        if plan.tool_id == "top_author_publications"
+                        else "year_asc"
+                        if plan.tool_id == "publication_growth"
+                        else f"value_{plan.sort_direction or 'desc'}"
+                    )
+                    if isinstance(plan, RichRootPlan)
                     else (
                         "work_grain"
                         if isinstance(plan, ScatterRootPlan)
@@ -424,7 +552,7 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                     )
                 ),
             },
-            adaptation=resolved_request.adaptation,
+            adaptation=adaptation,
             revision_available=revision_index < MAX_EVALUATION_REVISIONS,
         )
         executions.extend(evaluation.executions)
@@ -432,12 +560,14 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             break
         if evaluation.verdict == "fail" or not evaluation.revision_instruction:
             raise evaluation_error(evaluation)
-        plan, planner_executions = revise_root_plan(
+        revised_request = revise_root_request(
             prompt,
-            resolved_request.intent,
             evaluation.revision_instruction,
         )
-        executions.extend(planner_executions)
+        plan = revised_request.plan
+        intent = revised_request.intent
+        adaptation = revised_request.adaptation
+        executions.extend(revised_request.executions)
     else:
         raise RuntimeError("The bounded Root revision loop did not finish")
 
@@ -450,7 +580,74 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             "endYear": plan.to_year,
         },
     }
-    if isinstance(plan, CategoryRootPlan):
+    if isinstance(plan, RichRootPlan):
+        metadata = TOOL_METADATA[plan.tool_id]
+        category_domain = (
+            [
+                {"key": str(row["category_key"]), "label": row["label"]}
+                for row in rows
+            ]
+            if plan.tool_id
+            not in {"publication_growth", "top_author_publications"}
+            else []
+        )
+        root_plan = {
+            "source": "works",
+            "toolId": plan.tool_id,
+            "dimension": metadata["dimension"],
+            "metric": tool_metric(plan.tool_id),
+            "chartType": tool_chart_type(plan.tool_id),
+            "fixedPredicates": [year_predicate],
+            "linkedDimension": None,
+            "sort": (
+                "work_grain"
+                if plan.tool_id == "top_author_publications"
+                else "year_asc"
+                if plan.tool_id == "publication_growth"
+                else f"value_{plan.sort_direction or 'desc'}"
+            ),
+            "limit": plan.limit,
+            "categoryDomain": category_domain,
+            "fieldConvention": (
+                "single_primary_field"
+                if plan.tool_id == "average_citations_by_field"
+                else None
+            ),
+            "populationConvention": (
+                "year_over_year_change_in_distinct_works"
+                if plan.tool_id == "publication_growth"
+                else "fsu_affiliation_on_each_work"
+                if plan.tool_id in {
+                    "author_productivity",
+                    "author_citation_impact",
+                }
+                else "non_fsu_coauthors_with_fsu_coauthor_on_each_work"
+                if plan.tool_id == "fsu_collaborators"
+                else "derived_top_fsu_author_then_related_works"
+                if plan.tool_id == "top_author_publications"
+                else "works_ranked_by_cited_by_count"
+                if plan.tool_id == "citation_impact"
+                else "average_snapshot_citations_by_primary_field"
+            ),
+            "operations": child_plan_payload(
+                plan.tool_id,
+                plan.limit,
+                from_year=plan.from_year,
+                to_year=plan.to_year,
+                sort_direction=plan.sort_direction,
+            )["operations"],
+            "valueTitle": tool_value_display(plan.tool_id)[0],
+            "valueFormat": tool_value_display(plan.tool_id)[1],
+        }
+        if plan.tool_id == "top_author_publications":
+            root_plan.update(
+                {
+                    "xDimension": "publication_year",
+                    "yDimension": "cited_by_count",
+                    "grain": "work",
+                }
+            )
+    elif isinstance(plan, CategoryRootPlan):
         category_domain = [
             {"key": str(row["category_key"]), "label": row["label"]}
             for row in rows
@@ -463,11 +660,11 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             "chartType": "bar",
             "fixedPredicates": [year_predicate],
             "linkedDimension": None,
-            "sort": "value_desc",
+            "sort": f"value_{plan.sort_direction}",
             "limit": plan.limit,
             "categoryDomain": category_domain,
             "fieldConvention": "single_primary_field",
-            "populationConvention": "top_n_primary_fields",
+            "populationConvention": "ranked_primary_fields",
         }
     elif isinstance(plan, ProportionRootPlan):
         category_domain = [
@@ -528,7 +725,12 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                     plan.tool_id
                     if isinstance(
                         plan,
-                        (CategoryRootPlan, ScatterRootPlan, ProportionRootPlan),
+                        (
+                            CategoryRootPlan,
+                            ScatterRootPlan,
+                            ProportionRootPlan,
+                            RichRootPlan,
+                        ),
                     )
                     else None
                 ),
@@ -536,7 +738,78 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
                 datetime.now(),
             ],
         )
-        if isinstance(plan, CategoryRootPlan):
+        if isinstance(plan, RichRootPlan):
+            if plan.tool_id == "publication_growth":
+                cursor.execute(
+                    """
+                    INSERT INTO artifact_mark_membership
+                        (artifact_id, mark_key, work_id)
+                    SELECT %s, CAST(publication_year AS CHAR), openalex_id
+                    FROM works
+                    WHERE publication_year BETWEEN %s AND %s
+                    """,
+                    [artifact_id, plan.from_year, plan.to_year],
+                )
+            elif plan.tool_id in {"top_author_publications", "citation_impact"}:
+                work_keys = [
+                    str(
+                        row[
+                            "work_key"
+                            if plan.tool_id == "top_author_publications"
+                            else "category_key"
+                        ]
+                    )
+                    for row in rows
+                ]
+                placeholders = ", ".join(["%s"] * len(work_keys))
+                cursor.execute(
+                    f"""
+                    INSERT INTO artifact_mark_membership
+                        (artifact_id, mark_key, work_id)
+                    SELECT %s, openalex_id, openalex_id
+                    FROM works
+                    WHERE openalex_id IN ({placeholders})
+                    """,
+                    [artifact_id, *work_keys],
+                )
+            else:
+                category_keys = [str(row["category_key"]) for row in rows]
+                placeholders = ", ".join(["%s"] * len(category_keys))
+                if plan.tool_id == "average_citations_by_field":
+                    relation_table = "work_primary_fields"
+                    relation_key = "field_id"
+                    relation_filter = ""
+                else:
+                    relation_table = "work_authors"
+                    relation_key = "author_id"
+                    relation_filter = (
+                        "AND relation.is_fsu_affiliated = TRUE"
+                        if plan.tool_id
+                        in {"author_productivity", "author_citation_impact"}
+                        else """
+                            AND relation.is_fsu_affiliated = FALSE
+                            AND EXISTS (
+                                SELECT 1 FROM work_authors fsu_relation
+                                WHERE fsu_relation.work_id = work.openalex_id
+                                  AND fsu_relation.is_fsu_affiliated = TRUE
+                            )
+                        """
+                    )
+                cursor.execute(
+                    f"""
+                    INSERT IGNORE INTO artifact_mark_membership
+                        (artifact_id, mark_key, work_id)
+                    SELECT %s, relation.{relation_key}, work.openalex_id
+                    FROM works work
+                    JOIN {relation_table} relation
+                      ON relation.work_id = work.openalex_id
+                    WHERE work.publication_year BETWEEN %s AND %s
+                      {relation_filter}
+                      AND relation.{relation_key} IN ({placeholders})
+                    """,
+                    [artifact_id, plan.from_year, plan.to_year, *category_keys],
+                )
+        elif isinstance(plan, CategoryRootPlan):
             category_keys = [str(row["category_key"]) for row in rows]
             placeholders = ", ".join(["%s"] * len(category_keys))
             cursor.execute(
@@ -606,7 +879,48 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
         connection.commit()
         cursor.close()
 
-    if isinstance(plan, CategoryRootPlan):
+    if isinstance(plan, RichRootPlan):
+        metadata = TOOL_METADATA[plan.tool_id]
+        if plan.tool_id == "publication_growth":
+            data = [
+                {
+                    "year": int(row["year"]),
+                    "publicationCount": (
+                        float(row["publication_count"])
+                        if row["publication_count"] is not None
+                        else None
+                    ),
+                }
+                for row in rows
+            ]
+        elif plan.tool_id == "top_author_publications":
+            data = [
+                {
+                    "key": str(row["work_key"]),
+                    "label": row["label"],
+                    "publicationYear": int(row["publication_year"]),
+                    "citationCount": int(row["cited_by_count"]),
+                }
+                for row in rows
+            ]
+        else:
+            data = [
+                {
+                    "key": str(row["category_key"]),
+                    "label": row["label"],
+                    "value": (
+                        float(row["value"])
+                        if plan.tool_id == "average_citations_by_field"
+                        else int(row["value"])
+                    ),
+                }
+                for row in rows
+            ]
+        title = metadata["title"]
+        description = (
+            f"{metadata['description']} Scope: {plan.from_year}-{plan.to_year}."
+        )
+    elif isinstance(plan, CategoryRootPlan):
         data: List[Dict[str, Any]] = [
             {
                 "key": str(row["category_key"]),
@@ -615,9 +929,10 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             }
             for row in rows
         ]
-        title = "Top FSU research fields"
+        title = "FSU research fields"
         description = (
-            f"Top {plan.limit} primary research fields by distinct works "
+            f"{plan.limit} primary research fields with the "
+            f"{'fewest' if plan.sort_direction == 'asc' else 'most'} distinct works "
             f"from {plan.from_year} to {plan.to_year}."
         )
     elif isinstance(plan, ProportionRootPlan):
@@ -670,7 +985,7 @@ def create_root_analysis(prompt: str) -> Dict[str, Any]:
             "parameters": parameters,
             **agent_diagnostics(executions),
         },
-        "adaptationNotice": resolved_request.adaptation,
+        "adaptationNotice": adaptation,
         "provenance": {
             "provider": provenance["provider"],
             "institutionId": provenance["institution_id"],
@@ -692,6 +1007,9 @@ def create_child_analysis(
     limit: Optional[int] = 10,
     executions: Optional[List[Any]] = None,
     adaptation_notice: Optional[str] = None,
+    prompt_from_year: Optional[int] = None,
+    prompt_to_year: Optional[int] = None,
+    sort_direction: Optional[str] = None,
 ) -> Dict[str, Any]:
     metadata = TOOL_METADATA.get(tool_id)
     if metadata is None:
@@ -726,6 +1044,9 @@ def create_child_analysis(
             else None
         ),
         limit=limit,
+        prompt_from_year=prompt_from_year,
+        prompt_to_year=prompt_to_year,
+        sort_direction=sort_direction or "desc",
     )
     sql, parameters = build_child_analysis_query(plan)
 
@@ -750,8 +1071,15 @@ def create_child_analysis(
 
         prepared_relation = (
             "work_authors"
-            if tool_id == "author_productivity"
-            else "work_primary_fields" if tool_id == "research_fields" else None
+            if tool_id in {
+                "author_productivity",
+                "author_citation_impact",
+                "fsu_collaborators",
+                "top_author_publications",
+            }
+            else "work_primary_fields"
+            if tool_id in {"research_fields", "average_citations_by_field"}
+            else None
         )
         if prepared_relation is not None:
             cursor.execute(f"SELECT COUNT(*) AS count FROM {prepared_relation}")
@@ -787,6 +1115,13 @@ def create_child_analysis(
             placeholders = ", ".join(["%s"] * len(selected_category_keys))
             effective_scope_sql += f" AND scope.mark_key IN ({placeholders})"
             effective_scope_parameters.extend(selected_category_keys)
+        if prompt_from_year is not None and prompt_to_year is not None:
+            effective_scope_sql += (
+                " AND work.publication_year BETWEEN %s AND %s"
+            )
+            effective_scope_parameters.extend(
+                [prompt_from_year, prompt_to_year]
+            )
         cursor.execute(effective_scope_sql, effective_scope_parameters)
         effective_scope_count = int(cursor.fetchone()["work_count"])
         cursor.execute(
@@ -808,53 +1143,70 @@ def create_child_analysis(
             "source": "root_scope",
             "toolId": tool_id,
             "dimension": metadata["dimension"],
-            "metric": (
-                "work_points"
-                if tool_id == "citation_scatter"
-                else "cited_by_count"
-                if tool_id == "citation_impact"
-                else "distinct_work_count"
+            "metric": tool_metric(tool_id),
+            "chartType": tool_chart_type(tool_id),
+            "fixedPredicates": (
+                [
+                    {
+                        "field": "publication_year",
+                        "operator": "between",
+                        "value": {
+                            "startYear": prompt_from_year,
+                            "endYear": prompt_to_year,
+                        },
+                        "source": "prompt",
+                    }
+                ]
+                if prompt_from_year is not None
+                else []
             ),
-            "chartType": (
-                "line"
-                if tool_id == "publication_count_by_year"
-                else "scatter"
-                if tool_id == "citation_scatter"
-                else "donut"
-                if tool_id == "open_access_breakdown"
-                else "bar"
-            ),
-            "fixedPredicates": [],
             "linkedDimension": root_plan["dimension"],
             "linkedSelection": normalized_selection,
             "sort": (
                 "year_asc"
-                if tool_id == "publication_count_by_year"
+                if tool_id in {"publication_count_by_year", "publication_growth"}
                 else "work_grain"
-                if tool_id == "citation_scatter"
+                if tool_id in {"citation_scatter", "top_author_publications"}
                 else "partition_order"
                 if tool_id == "open_access_breakdown"
-                else "value_desc"
+                else f"value_{sort_direction or 'desc'}"
             ),
             "limit": plan.limit,
             "fieldConvention": (
-                "single_primary_field" if tool_id == "research_fields" else None
+                "single_primary_field"
+                if tool_id in {"research_fields", "average_citations_by_field"}
+                else None
             ),
             "populationConvention": (
-                "distinct_works_by_year"
+                "year_over_year_change_in_distinct_works"
+                if tool_id == "publication_growth"
+                else "distinct_works_by_year"
                 if tool_id == "publication_count_by_year"
                 else "one_point_per_work"
                 if tool_id == "citation_scatter"
                 else "exclusive_open_access_partition"
                 if tool_id == "open_access_breakdown"
                 else "fsu_affiliation_on_each_work"
-                if tool_id == "author_productivity"
+                if tool_id in {"author_productivity", "author_citation_impact"}
+                else "non_fsu_coauthors_with_fsu_coauthor_on_each_work"
+                if tool_id == "fsu_collaborators"
+                else "derived_top_fsu_author_then_one_point_per_related_work"
+                if tool_id == "top_author_publications"
                 else (
                     "works_with_a_primary_field"
                     if tool_id == "research_fields"
                     else "works_ranked_by_cited_by_count"
                 )
             ),
+            "operations": child_plan_payload(
+                tool_id,
+                limit,
+                from_year=prompt_from_year,
+                to_year=prompt_to_year,
+                sort_direction=sort_direction,
+            )["operations"],
+            "valueTitle": tool_value_display(tool_id)[0],
+            "valueFormat": tool_value_display(tool_id)[1],
             "denominatorConvention": (
                 "all_distinct_works_in_effective_scope"
                 if tool_id == "open_access_breakdown"
@@ -880,9 +1232,9 @@ def create_child_analysis(
             str(
                 row[
                     "year"
-                    if tool_id == "publication_count_by_year"
+                    if tool_id in {"publication_count_by_year", "publication_growth"}
                     else "work_key"
-                    if tool_id == "citation_scatter"
+                    if tool_id in {"citation_scatter", "top_author_publications"}
                     else "category_key"
                 ]
             )
@@ -899,6 +1251,8 @@ def create_child_analysis(
             max_citations,
             selected_category_keys,
             category_keys,
+            prompt_from_year,
+            prompt_to_year,
         )
         connection.commit()
         cursor.close()
@@ -911,6 +1265,8 @@ def create_child_analysis(
         scope_label = f"{len(selected_category_keys)} selected categories"
     else:
         scope_label = "full Root Scope"
+    if prompt_from_year is not None:
+        scope_label += f"; prompt years {prompt_from_year}-{prompt_to_year}"
     return {
         "artifactId": child_id,
         "nodeId": node_id,
@@ -928,22 +1284,30 @@ def create_child_analysis(
                 }
                 for row in rows
             ]
-            if tool_id == "citation_scatter"
+            if tool_id in {"citation_scatter", "top_author_publications"}
             else [
                 {
                     "year": int(row["year"]),
-                    "publicationCount": int(row["publication_count"]),
+                    "publicationCount": (
+                        float(row["publication_count"])
+                        if row["publication_count"] is not None
+                        else None
+                    ),
                 }
                 for row in rows
             ]
-            if tool_id == "publication_count_by_year"
+            if tool_id in {"publication_count_by_year", "publication_growth"}
             else proportion_data(rows)
             if tool_id == "open_access_breakdown"
             else [
                 {
                     "key": str(row["category_key"]),
                     "label": row["label"],
-                    "value": int(row["value"]),
+                    "value": (
+                        float(row["value"])
+                        if tool_id == "average_citations_by_field"
+                        else int(row["value"])
+                    ),
                 }
                 for row in rows
             ]
@@ -1005,12 +1369,24 @@ def create_child_analysis_from_prompt(
     validate_root_linked_selection(root_plan, normalized_selection)
 
     resolved_request = resolve_child_request(prompt)
+    intent = resolved_request.intent
+    adaptation = resolved_request.adaptation
     tool_id = resolved_request.tool_id
     limit = resolved_request.limit
+    prompt_from_year = resolved_request.prompt_from_year
+    prompt_to_year = resolved_request.prompt_to_year
+    sort_direction = resolved_request.sort_direction
+    validate_root_selection(root_plan, prompt_from_year, prompt_to_year)
     executions = list(resolved_request.executions)
 
     for revision_index in range(MAX_EVALUATION_REVISIONS + 1):
-        executor_executions = authorize_child_execution(tool_id, limit)
+        executor_executions = authorize_child_execution(
+            tool_id,
+            limit,
+            from_year=prompt_from_year,
+            to_year=prompt_to_year,
+            sort_direction=sort_direction,
+        )
         executions.extend(executor_executions)
         preview_plan = ChildAnalysisPlan(
             tool_id=tool_id,
@@ -1025,6 +1401,9 @@ def create_child_analysis_from_prompt(
                 else None
             ),
             limit=limit,
+            prompt_from_year=prompt_from_year,
+            prompt_to_year=prompt_to_year,
+            sort_direction=sort_direction or "desc",
         )
         preview_sql, preview_parameters = build_child_analysis_query(preview_plan)
         with connect(read_database_config()) as connection:
@@ -1034,49 +1413,56 @@ def create_child_analysis_from_prompt(
             cursor.close()
         values = (
             [int(row["cited_by_count"]) for row in preview_rows]
-            if tool_id == "citation_scatter"
-            else [int(row["publication_count"]) for row in preview_rows]
-            if tool_id == "publication_count_by_year"
-            else [int(row["value"]) for row in preview_rows]
+            if tool_id in {"citation_scatter", "top_author_publications"}
+            else [
+                float(row["publication_count"])
+                for row in preview_rows
+                if row["publication_count"] is not None
+            ]
+            if tool_id in {"publication_count_by_year", "publication_growth"}
+            else [float(row["value"]) for row in preview_rows]
         )
         evaluation = evaluate_creation(
             prompt=prompt,
             request_kind="child",
-            intent=resolved_request.intent,
-            plan=child_plan_payload(tool_id, limit),
+            intent=intent,
+            plan=child_plan_payload(
+                tool_id,
+                limit,
+                from_year=prompt_from_year,
+                to_year=prompt_to_year,
+                sort_direction=sort_direction,
+            ),
             execution_command=executor_executions[-1].output,
             result_summary={
                 "rowCount": len(preview_rows),
                 "resultColumns": (
                     ["work_key", "label", "publication_year", "cited_by_count"]
-                    if tool_id == "citation_scatter"
+                    if tool_id in {"citation_scatter", "top_author_publications"}
                     else ["year", "publication_count"]
-                    if tool_id == "publication_count_by_year"
+                    if tool_id in {"publication_count_by_year", "publication_growth"}
                     else ["category_key", "label", "value"]
                 ),
-                "metric": (
-                    "work_points"
-                    if tool_id == "citation_scatter"
-                    else "distinct_work_count"
-                    if tool_id == "publication_count_by_year"
-                    else "cited_by_count"
-                    if tool_id == "citation_impact"
-                    else "distinct_work_count"
-                ),
+                "metric": tool_metric(tool_id),
                 "sort": (
                     "work_grain"
-                    if tool_id == "citation_scatter"
+                    if tool_id in {"citation_scatter", "top_author_publications"}
                     else "year_asc"
-                    if tool_id == "publication_count_by_year"
+                    if tool_id in {"publication_count_by_year", "publication_growth"}
                     else "partition_order"
                     if tool_id == "open_access_breakdown"
-                    else "value_desc"
+                    else f"value_{sort_direction or 'desc'}"
                 ),
                 "highestValue": max(values) if values else None,
                 "lowestDisplayedValue": min(values) if values else None,
                 "selection": normalized_selection,
+                "promptYearFilter": (
+                    {"fromYear": prompt_from_year, "toYear": prompt_to_year}
+                    if prompt_from_year is not None
+                    else None
+                ),
             },
-            adaptation=resolved_request.adaptation,
+            adaptation=adaptation,
             revision_available=revision_index < MAX_EVALUATION_REVISIONS,
         )
         executions.extend(evaluation.executions)
@@ -1084,12 +1470,19 @@ def create_child_analysis_from_prompt(
             break
         if evaluation.verdict == "fail" or not evaluation.revision_instruction:
             raise evaluation_error(evaluation)
-        tool_id, limit, planner_executions = revise_child_plan(
+        revised_request = revise_child_request(
             prompt,
-            resolved_request.intent,
             evaluation.revision_instruction,
         )
-        executions.extend(planner_executions)
+        intent = revised_request.intent
+        adaptation = revised_request.adaptation
+        tool_id = revised_request.tool_id
+        limit = revised_request.limit
+        prompt_from_year = revised_request.prompt_from_year
+        prompt_to_year = revised_request.prompt_to_year
+        sort_direction = revised_request.sort_direction
+        validate_root_selection(root_plan, prompt_from_year, prompt_to_year)
+        executions.extend(revised_request.executions)
     else:
         raise RuntimeError("The bounded Child revision loop did not finish")
 
@@ -1099,7 +1492,10 @@ def create_child_analysis_from_prompt(
         normalized_selection,
         limit=limit,
         executions=executions,
-        adaptation_notice=resolved_request.adaptation,
+        adaptation_notice=adaptation,
+        prompt_from_year=prompt_from_year,
+        prompt_to_year=prompt_to_year,
+        sort_direction=sort_direction,
     )
 
 
@@ -1206,6 +1602,24 @@ def filter_child_analyses(
                 stored_plan = json.loads(stored_plan)
             stored_limit = stored_plan.get("limit", 10)
             limit = int(stored_limit) if stored_limit is not None else None
+            prompt_predicate = next(
+                (
+                    predicate
+                    for predicate in stored_plan.get("fixedPredicates", [])
+                    if predicate.get("source") == "prompt"
+                    and predicate.get("field") == "publication_year"
+                ),
+                None,
+            )
+            prompt_value = (
+                prompt_predicate.get("value", {})
+                if isinstance(prompt_predicate, dict)
+                else {}
+            )
+            prompt_from_year = prompt_value.get("startYear")
+            prompt_to_year = prompt_value.get("endYear")
+            stored_sort = str(stored_plan.get("sort", "value_desc"))
+            sort_direction = "asc" if stored_sort.endswith("_asc") else "desc"
             query_plan = ChildAnalysisPlan(
                 tool_id=tool_id,
                 root_artifact_id=root_artifact_id,
@@ -1219,10 +1633,25 @@ def filter_child_analyses(
                     else None
                 ),
                 limit=limit,
+                prompt_from_year=prompt_from_year,
+                prompt_to_year=prompt_to_year,
+                sort_direction=sort_direction,
             )
             sql, parameters = build_child_analysis_query(query_plan)
             cursor.execute(sql, parameters)
             rows = cursor.fetchall()
+
+            child_effective_sql = effective_scope_sql
+            child_effective_parameters = list(effective_scope_parameters)
+            if prompt_from_year is not None and prompt_to_year is not None:
+                child_effective_sql += (
+                    " AND work.publication_year BETWEEN %s AND %s"
+                )
+                child_effective_parameters.extend(
+                    [prompt_from_year, prompt_to_year]
+                )
+            cursor.execute(child_effective_sql, child_effective_parameters)
+            child_effective_scope_count = int(cursor.fetchone()["work_count"])
 
             updated_plan = replace_linked_selection(
                 stored_plan,
@@ -1246,14 +1675,16 @@ def filter_child_analyses(
                     str(
                         row[
                             "work_key"
-                            if tool_id == "citation_scatter"
+                            if tool_id in {"citation_scatter", "top_author_publications"}
                             else "year"
-                            if tool_id == "publication_count_by_year"
+                            if tool_id in {"publication_count_by_year", "publication_growth"}
                             else "category_key"
                         ]
                     )
                     for row in rows
                 ],
+                prompt_from_year,
+                prompt_to_year,
             )
             scope_label = (
                 f"{from_year}-{to_year}"
@@ -1282,22 +1713,30 @@ def filter_child_analyses(
                             }
                             for row in rows
                         ]
-                        if tool_id == "citation_scatter"
+                        if tool_id in {"citation_scatter", "top_author_publications"}
                         else [
                             {
                                 "year": int(row["year"]),
-                                "publicationCount": int(row["publication_count"]),
+                                "publicationCount": (
+                                    float(row["publication_count"])
+                                    if row["publication_count"] is not None
+                                    else None
+                                ),
                             }
                             for row in rows
                         ]
-                        if tool_id == "publication_count_by_year"
+                        if tool_id in {"publication_count_by_year", "publication_growth"}
                         else proportion_data(rows)
                         if tool_id == "open_access_breakdown"
                         else [
                             {
                                 "key": str(row["category_key"]),
                                 "label": row["label"],
-                                "value": int(row["value"]),
+                                "value": (
+                                    float(row["value"])
+                                    if tool_id == "average_citations_by_field"
+                                    else int(row["value"])
+                                ),
                             }
                             for row in rows
                         ]
@@ -1307,7 +1746,7 @@ def filter_child_analyses(
                     "diagnostics": {
                         "validation": "passed",
                         "rootScopeCount": root_scope_count,
-                        "effectiveScopeCount": effective_scope_count,
+                        "effectiveScopeCount": child_effective_scope_count,
                         "sql": compact_sql(sql),
                         "parameters": parameters,
                         "modelCalls": 0,

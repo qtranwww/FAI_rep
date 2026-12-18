@@ -1,6 +1,6 @@
 export interface PublicationDatum {
   year: number
-  publicationCount: number
+  publicationCount: number | null
 }
 
 export interface CategoryDatum {
@@ -68,6 +68,9 @@ export interface AnalysisPlan {
   denominatorConvention?: string | null
   unknownCategory?: string
   categoryDomain?: Array<{ key: string; label: string }>
+  operations?: string[]
+  valueTitle?: string
+  valueFormat?: string
 }
 
 export interface AnalysisDiagnostics {
@@ -93,10 +96,15 @@ export interface EffectiveParameters {
 export type AnalysisToolId =
   | 'publication_count_by_year'
   | 'author_productivity'
+  | 'author_citation_impact'
   | 'research_fields'
   | 'citation_impact'
   | 'citation_scatter'
   | 'open_access_breakdown'
+  | 'average_citations_by_field'
+  | 'publication_growth'
+  | 'fsu_collaborators'
+  | 'top_author_publications'
 
 export interface AnalysisArtifact {
   id: string

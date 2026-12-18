@@ -50,8 +50,14 @@ def _json_object(text: str) -> Dict[str, Any]:
         candidate = fenced.group(1)
     try:
         value = json.loads(candidate)
-    except json.JSONDecodeError as error:
-        raise AgentOutputError("Agent returned malformed JSON") from error
+    except json.JSONDecodeError as original_error:
+        object_start = candidate.find("{")
+        if object_start < 0:
+            raise AgentOutputError("Agent returned malformed JSON") from original_error
+        try:
+            value, _ = json.JSONDecoder().raw_decode(candidate[object_start:])
+        except json.JSONDecodeError as error:
+            raise AgentOutputError("Agent returned malformed JSON") from error
     if not isinstance(value, dict):
         raise AgentOutputError("Agent output must be a JSON object")
     return value

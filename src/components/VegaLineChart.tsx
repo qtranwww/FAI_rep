@@ -16,6 +16,8 @@ interface VegaLineChartProps {
     selection: YearSelection | null,
     anchor: PointerPosition,
   ) => void
+  valueTitle?: string
+  valueFormat?: string
 }
 
 function selectionFromSignal(
@@ -61,6 +63,8 @@ export function VegaLineChart({
   onSelectionChange,
   onSelectionStart,
   onSelectionComplete,
+  valueTitle = 'Publications',
+  valueFormat = ',d',
 }: VegaLineChartProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState(false)
@@ -129,7 +133,7 @@ export function VegaLineChart({
         y: {
           field: 'publicationCount',
           type: 'quantitative',
-          title: 'Publications',
+          title: valueTitle,
           scale: { zero: false },
         },
         tooltip: [
@@ -137,8 +141,8 @@ export function VegaLineChart({
           {
             field: 'publicationCount',
             type: 'quantitative',
-            title: 'Publications',
-            format: ',d',
+            title: valueTitle,
+            format: valueFormat,
           },
         ],
       },
@@ -210,6 +214,8 @@ export function VegaLineChart({
     onSelectionComplete,
     onSelectionStart,
     selectionEnabled,
+    valueFormat,
+    valueTitle,
   ])
 
   if (error) {

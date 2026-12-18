@@ -134,6 +134,8 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
                 onSelectionChange={handleSelectionChange}
                 onSelectionStart={handleSelectionStart}
                 onSelectionComplete={handleSelectionComplete}
+                valueTitle={artifact.plan.valueTitle}
+                valueFormat={artifact.plan.valueFormat}
               />
             ) : artifact.plan.chartType === 'scatter' ? (
               <VegaScatterChart
@@ -158,6 +160,11 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
                 onSelectionChange={handleSelectionChange}
                 onSelectionStart={handleSelectionStart}
                 onSelectionComplete={handleSelectionComplete}
+                valueTitle={artifact.plan.valueTitle}
+                valueFormat={artifact.plan.valueFormat}
+                sortDirection={
+                  artifact.plan.sort === 'value_asc' ? 'asc' : 'desc'
+                }
               />
             )}
           </div>
@@ -192,6 +199,9 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
               ) : null}
               {artifact.plan.denominatorConvention ? (
                 <div><dt>Denominator</dt><dd>{artifact.plan.denominatorConvention}</dd></div>
+              ) : null}
+              {artifact.plan.operations?.length ? (
+                <div><dt>Operations</dt><dd>{artifact.plan.operations.join(' → ')}</dd></div>
               ) : null}
             </dl>
             <span>Parameterized SQL</span>

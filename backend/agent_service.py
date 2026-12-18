@@ -1,3 +1,4 @@
+import json
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -6,7 +7,9 @@ from .query_builder import (
     CategoryRootPlan,
     ProportionRootPlan,
     PublicationCountPlan,
+    RichRootPlan,
     ScatterRootPlan,
+    is_supported_result_limit,
 )
 
 
@@ -15,16 +18,27 @@ ROOT_INTENTS = {
     "research_fields",
     "citation_scatter",
     "open_access_breakdown",
+    "author_productivity",
+    "author_citation_impact",
+    "average_citations_by_field",
+    "publication_growth",
+    "fsu_collaborators",
+    "top_author_publications",
+    "citation_impact",
 }
 CHILD_INTENTS = {
     "publication_count_by_year",
     "author_productivity",
+    "author_citation_impact",
     "research_fields",
     "citation_impact",
     "citation_scatter",
     "open_access_breakdown",
+    "average_citations_by_field",
+    "publication_growth",
+    "fsu_collaborators",
+    "top_author_publications",
 }
-SUPPORTED_LIMITS = {3, 5, 10, 20}
 MAX_OUTPUT_REPAIRS = 1
 MAX_EVALUATION_REVISIONS = 1
 RootPlan = Union[
@@ -32,6 +46,7 @@ RootPlan = Union[
     CategoryRootPlan,
     ScatterRootPlan,
     ProportionRootPlan,
+    RichRootPlan,
 ]
 
 
@@ -49,6 +64,9 @@ class ResolvedChildRequest:
     tool_id: str
     limit: Optional[int]
     adaptation: Optional[str]
+    prompt_from_year: Optional[int]
+    prompt_to_year: Optional[int]
+    sort_direction: Optional[str]
     executions: List[AgentExecution]
 
 
@@ -64,16 +82,26 @@ def _validate_intent(
     output: Dict[str, Any],
     request_kind: str,
 ) -> Dict[str, Any]:
-    expected_keys = {
+    required_keys = {
         "status",
         "analysisKind",
         "fromYear",
         "toYear",
         "limit",
-        "adaptation",
     }
-    if set(output) != expected_keys:
+    if not required_keys.issubset(output):
         raise AgentOutputError("Intent Agent returned an invalid schema")
+    output = {
+        "status": output["status"],
+        "analysisKind": output["analysisKind"],
+        "fromYear": output["fromYear"],
+        "toYear": output["toYear"],
+        "limit": output["limit"],
+        "sortDirection": output.get("sortDirection"),
+        "adaptation": output.get("adaptation"),
+    }
+    if output["status"] in {"ok", "success"}:
+        output = {**output, "status": "supported"}
     if output["status"] == "unsupported":
         raise ValueError(
             output["adaptation"]
@@ -92,9 +120,15 @@ def _validate_intent(
         output = {**output, "adaptation": None}
 
     analysis_kind = output["analysisKind"]
+    if analysis_kind == "top_author_publications":
+        # "Top 1" describes the derived author, not a limit or ordering on the
+        # resulting work-level scatter points.
+        output = {**output, "limit": None, "sortDirection": None}
     if request_kind == "root":
         if analysis_kind not in ROOT_INTENTS:
             raise AgentOutputError("Intent is not supported for a Root analysis")
+        if output["fromYear"] is None and output["toYear"] is None:
+            output = {**output, "fromYear": 2020, "toYear": 2025}
         from_year = output["fromYear"]
         to_year = output["toYear"]
         if not isinstance(from_year, int) or not isinstance(to_year, int):
@@ -105,34 +139,71 @@ def _validate_intent(
             "publication_count_by_year",
             "citation_scatter",
             "open_access_breakdown",
+            "publication_growth",
+            "top_author_publications",
         }:
             if output["limit"] is not None:
                 raise AgentOutputError("This Root cannot define a result limit")
-        elif output["limit"] not in SUPPORTED_LIMITS:
+        elif analysis_kind == "average_citations_by_field":
+            if not is_supported_result_limit(output["limit"], optional=True):
+                raise AgentOutputError("Average field limit is not supported")
+        elif not is_supported_result_limit(output["limit"]):
             raise AgentOutputError("Categorical Root limit is not supported")
     else:
         if analysis_kind not in CHILD_INTENTS:
             raise AgentOutputError("Intent is not supported for a Child analysis")
-        if output["fromYear"] is not None or output["toYear"] is not None:
-            raise AgentOutputError("Child intent cannot define selection years")
+        from_year = output["fromYear"]
+        to_year = output["toYear"]
+        if (from_year is None) != (to_year is None):
+            raise AgentOutputError("Child prompt requires both year bounds")
+        if from_year is not None and (
+            not isinstance(from_year, int)
+            or not isinstance(to_year, int)
+            or from_year < 2020
+            or to_year > 2025
+            or from_year > to_year
+        ):
+            raise AgentOutputError("Child prompt years must be inside 2020-2025")
         if analysis_kind in {
             "publication_count_by_year",
             "citation_scatter",
             "open_access_breakdown",
+            "publication_growth",
+            "top_author_publications",
         }:
             if output["limit"] is not None:
-                raise AgentOutputError("A scatter Child cannot define a limit")
-        elif output["limit"] not in SUPPORTED_LIMITS:
+                raise AgentOutputError("This Child cannot define a limit")
+        elif analysis_kind == "average_citations_by_field":
+            if not is_supported_result_limit(output["limit"], optional=True):
+                raise AgentOutputError("Average field limit is not supported")
+        elif not is_supported_result_limit(output["limit"]):
             raise AgentOutputError("Child result limit is not supported")
+    sort_direction = output["sortDirection"]
+    rankable = {
+        "author_productivity",
+        "author_citation_impact",
+        "research_fields",
+        "citation_impact",
+        "average_citations_by_field",
+        "fsu_collaborators",
+    }
+    if analysis_kind in rankable:
+        if sort_direction is None:
+            output = {**output, "sortDirection": "desc"}
+        elif sort_direction not in {"asc", "desc"}:
+            raise AgentOutputError("Intent sort direction is invalid")
+    elif sort_direction is not None:
+        raise AgentOutputError("This intent cannot define a sort direction")
     return output
 
 
 def _run_intent(
     request_kind: str,
     prompt: str,
+    initial_feedback: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], List[AgentExecution]]:
     executions: List[AgentExecution] = []
-    feedback: Optional[str] = None
+    feedback = initial_feedback
     for attempt in range(MAX_OUTPUT_REPAIRS + 1):
         payload: Dict[str, Any] = {
             "requestKind": request_kind,
@@ -144,10 +215,15 @@ def _run_intent(
         executions.append(execution)
         try:
             return _validate_intent(execution.output, request_kind), executions
-        except AgentOutputError as error:
+        except (AgentOutputError, ValueError) as error:
             if attempt >= MAX_OUTPUT_REPAIRS:
                 raise
-            feedback = str(error)
+            feedback = (
+                "Re-check the question against every supported analysis before "
+                "returning unsupported. Previous validation: " + str(error)
+                if isinstance(error, ValueError)
+                else str(error)
+            )
     raise AgentOutputError("Intent Agent could not produce a valid intent")
 
 
@@ -175,6 +251,7 @@ def _validate_root_plan(
             "chartType": "bar",
             "fromYear": intent["fromYear"],
             "toYear": intent["toYear"],
+            "sortDirection": intent.get("sortDirection"),
             "limit": intent["limit"],
         }
     elif intent["analysisKind"] == "citation_scatter":
@@ -189,7 +266,7 @@ def _validate_root_plan(
             "toYear": intent["toYear"],
             "limit": None,
         }
-    else:
+    elif intent["analysisKind"] == "open_access_breakdown":
         expected = {
             "planType": "root",
             "toolId": "open_access_breakdown",
@@ -200,13 +277,59 @@ def _validate_root_plan(
             "toYear": intent["toYear"],
             "limit": None,
         }
-    if output != expected:
-        raise AgentOutputError("Planner Agent returned an invalid Root plan")
+    else:
+        tool_id = intent["analysisKind"]
+        expected = {
+            "planType": "root",
+            "toolId": tool_id,
+            "dimension": (
+                "publication_year"
+                if tool_id == "publication_growth"
+                else "research_field"
+                if tool_id == "average_citations_by_field"
+                else "publication_year,cited_by_count"
+                if tool_id == "top_author_publications"
+                else "publication"
+                if tool_id == "citation_impact"
+                else "author"
+            ),
+            "metric": (
+                "year_over_year_percent_change"
+                if tool_id == "publication_growth"
+                else "average_citation_count"
+                if tool_id == "average_citations_by_field"
+                else "work_points"
+                if tool_id == "top_author_publications"
+                else "cited_by_count"
+                if tool_id == "citation_impact"
+                else "total_citation_count"
+                if tool_id == "author_citation_impact"
+                else "distinct_work_count"
+            ),
+            "chartType": (
+                "line"
+                if tool_id == "publication_growth"
+                else "scatter"
+                if tool_id == "top_author_publications"
+                else "bar"
+            ),
+            "fromYear": intent["fromYear"],
+            "toYear": intent["toYear"],
+            "sortDirection": intent.get("sortDirection"),
+            "limit": intent["limit"],
+        }
+    if not all(output.get(key) == value for key, value in expected.items()):
+        raise AgentOutputError(
+            "Planner Agent must return exactly this Root plan: "
+            + json.dumps(expected, separators=(",", ":"))
+        )
+    output = expected
     if output["toolId"] == "research_fields":
         return CategoryRootPlan(
             from_year=int(output["fromYear"]),
             to_year=int(output["toYear"]),
             limit=int(output["limit"]),
+            sort_direction=str(output["sortDirection"]),
         )
     if output["toolId"] == "citation_scatter":
         return ScatterRootPlan(
@@ -217,6 +340,22 @@ def _validate_root_plan(
         return ProportionRootPlan(
             from_year=int(output["fromYear"]),
             to_year=int(output["toYear"]),
+        )
+    if output["toolId"] in {
+        "author_productivity",
+        "author_citation_impact",
+        "average_citations_by_field",
+        "publication_growth",
+        "fsu_collaborators",
+        "top_author_publications",
+        "citation_impact",
+    }:
+        return RichRootPlan(
+            tool_id=str(output["toolId"]),
+            from_year=int(output["fromYear"]),
+            to_year=int(output["toYear"]),
+            limit=(int(output["limit"]) if output["limit"] is not None else None),
+            sort_direction=output.get("sortDirection"),
         )
     return PublicationCountPlan(
         from_year=int(output["fromYear"]),
@@ -230,9 +369,12 @@ def _validate_child_plan(
 ) -> Tuple[str, Optional[int]]:
     chart_type = (
         "line"
-        if intent["analysisKind"] == "publication_count_by_year"
+        if intent["analysisKind"] in {
+            "publication_count_by_year",
+            "publication_growth",
+        }
         else "scatter"
-        if intent["analysisKind"] == "citation_scatter"
+        if intent["analysisKind"] in {"citation_scatter", "top_author_publications"}
         else "donut"
         if intent["analysisKind"] == "open_access_breakdown"
         else "bar"
@@ -243,13 +385,92 @@ def _validate_child_plan(
         "chartType": chart_type,
         "limit": intent["limit"],
     }
-    if output != expected:
-        raise AgentOutputError("Planner Agent returned an invalid Child plan")
-    limit = output["limit"]
-    return str(output["toolId"]), int(limit) if limit is not None else None
+    expanded_expected = {
+        **expected,
+        "metric": (
+            "average_citation_count"
+            if intent["analysisKind"] == "average_citations_by_field"
+            else "year_over_year_percent_change"
+            if intent["analysisKind"] == "publication_growth"
+            else "cited_by_count"
+            if intent["analysisKind"] == "citation_impact"
+            else "work_points"
+            if intent["analysisKind"] in {"citation_scatter", "top_author_publications"}
+            else "total_citation_count"
+            if intent["analysisKind"] == "author_citation_impact"
+            else "distinct_work_count"
+        ),
+        "sortDirection": intent.get("sortDirection"),
+        "fromYear": intent["fromYear"],
+        "toYear": intent["toYear"],
+    }
+    matches_compact = all(
+        output.get(key) == value for key, value in expected.items()
+    )
+    matches_expanded = all(
+        output.get(key) == value for key, value in expanded_expected.items()
+    )
+    if not matches_compact and not matches_expanded:
+        raise AgentOutputError(
+            "Planner Agent must return exactly this Child plan: "
+            + json.dumps(expanded_expected, separators=(",", ":"))
+        )
+    limit = intent["limit"]
+    return (
+        str(intent["analysisKind"]),
+        int(limit) if limit is not None else None,
+    )
 
 
 def root_plan_payload(plan: RootPlan) -> Dict[str, Any]:
+    if isinstance(plan, RichRootPlan):
+        payload = {
+            "planType": "root",
+            "toolId": plan.tool_id,
+            "dimension": (
+                "publication_year"
+                if plan.tool_id == "publication_growth"
+                else "research_field"
+                if plan.tool_id == "average_citations_by_field"
+                else "publication_year,cited_by_count"
+                if plan.tool_id == "top_author_publications"
+                else "publication"
+                if plan.tool_id == "citation_impact"
+                else "author"
+            ),
+            "metric": (
+                "year_over_year_percent_change"
+                if plan.tool_id == "publication_growth"
+                else "average_citation_count"
+                if plan.tool_id == "average_citations_by_field"
+                else "work_points"
+                if plan.tool_id == "top_author_publications"
+                else "cited_by_count"
+                if plan.tool_id == "citation_impact"
+                else "total_citation_count"
+                if plan.tool_id == "author_citation_impact"
+                else "distinct_work_count"
+            ),
+            "chartType": (
+                "line"
+                if plan.tool_id == "publication_growth"
+                else "scatter"
+                if plan.tool_id == "top_author_publications"
+                else "bar"
+            ),
+            "fromYear": plan.from_year,
+            "toYear": plan.to_year,
+            "sortDirection": plan.sort_direction,
+            "limit": plan.limit,
+        }
+        payload["operations"] = child_plan_payload(
+            plan.tool_id,
+            plan.limit,
+            from_year=plan.from_year,
+            to_year=plan.to_year,
+            sort_direction=plan.sort_direction,
+        )["operations"]
+        return payload
     if isinstance(plan, CategoryRootPlan):
         return {
             "planType": "root",
@@ -259,6 +480,7 @@ def root_plan_payload(plan: RootPlan) -> Dict[str, Any]:
             "chartType": "bar",
             "fromYear": plan.from_year,
             "toYear": plan.to_year,
+            "sortDirection": plan.sort_direction,
             "limit": plan.limit,
         }
     if isinstance(plan, ScatterRootPlan):
@@ -296,21 +518,72 @@ def root_plan_payload(plan: RootPlan) -> Dict[str, Any]:
     }
 
 
-def child_plan_payload(tool_id: str, limit: Optional[int]) -> Dict[str, Any]:
-    return {
+def child_plan_payload(
+    tool_id: str,
+    limit: Optional[int],
+    *,
+    from_year: Optional[int] = None,
+    to_year: Optional[int] = None,
+    sort_direction: Optional[str] = None,
+) -> Dict[str, Any]:
+    metric = (
+        "average_citation_count"
+        if tool_id == "average_citations_by_field"
+        else "year_over_year_percent_change"
+        if tool_id == "publication_growth"
+        else "cited_by_count"
+        if tool_id == "citation_impact"
+        else "work_points"
+        if tool_id in {"citation_scatter", "top_author_publications"}
+        else "total_citation_count"
+        if tool_id == "author_citation_impact"
+        else "distinct_work_count"
+    )
+    operations = ["SELECT_ROOT_SCOPE"]
+    if from_year is not None:
+        operations.append("FILTER_PUBLICATION_YEAR")
+    if tool_id == "top_author_publications":
+        operations.extend(["RANK_AUTHORS", "DERIVE_TOP_AUTHOR", "FILTER_BY_AUTHOR"])
+    elif tool_id == "average_citations_by_field":
+        operations.extend(["JOIN_PRIMARY_FIELD", "GROUP_BY_FIELD", "AVG_CITATIONS"])
+    elif tool_id == "publication_growth":
+        operations.extend(["GROUP_BY_YEAR", "COUNT_DISTINCT_WORKS", "CALCULATE_GROWTH"])
+    elif tool_id == "fsu_collaborators":
+        operations.extend(["JOIN_AUTHORSHIP", "FILTER_NON_FSU_COAUTHORS", "COUNT_DISTINCT_WORKS"])
+    elif tool_id == "author_productivity":
+        operations.extend(["JOIN_AUTHORSHIP", "FILTER_FSU_AFFILIATION", "GROUP_BY_AUTHOR", "COUNT_DISTINCT_WORKS"])
+    elif tool_id == "author_citation_impact":
+        operations.extend(["JOIN_AUTHORSHIP", "FILTER_FSU_AFFILIATION", "GROUP_BY_AUTHOR", "SUM_CITATIONS"])
+    elif tool_id == "research_fields":
+        operations.extend(["JOIN_PRIMARY_FIELD", "GROUP_BY_FIELD", "COUNT_DISTINCT_WORKS"])
+    elif tool_id == "citation_impact":
+        operations.extend(["SELECT_WORK", "SORT_CITATIONS"])
+    elif tool_id == "publication_count_by_year":
+        operations.extend(["GROUP_BY_YEAR", "COUNT_DISTINCT_WORKS"])
+    if sort_direction is not None:
+        operations.append(f"SORT_{sort_direction.upper()}")
+    if limit is not None:
+        operations.append("LIMIT")
+    payload = {
         "planType": "child",
         "toolId": tool_id,
         "chartType": (
             "line"
-            if tool_id == "publication_count_by_year"
+            if tool_id in {"publication_count_by_year", "publication_growth"}
             else "scatter"
-            if tool_id == "citation_scatter"
+            if tool_id in {"citation_scatter", "top_author_publications"}
             else "donut"
             if tool_id == "open_access_breakdown"
             else "bar"
         ),
+        "metric": metric,
+        "sortDirection": sort_direction,
+        "fromYear": from_year,
+        "toYear": to_year,
         "limit": limit,
+        "operations": operations,
     }
+    return payload
 
 
 def _run_root_planner(
@@ -385,6 +658,9 @@ def resolve_child_request(prompt: str) -> ResolvedChildRequest:
         tool_id=tool_id,
         limit=limit,
         adaptation=intent["adaptation"],
+        prompt_from_year=intent["fromYear"],
+        prompt_to_year=intent["toYear"],
+        sort_direction=intent.get("sortDirection"),
         executions=[*intent_executions, *planner_executions],
     )
 
@@ -405,17 +681,64 @@ def revise_child_plan(
     return _run_child_planner(prompt, intent, feedback)
 
 
+def revise_root_request(
+    prompt: str,
+    feedback: str,
+) -> ResolvedRootRequest:
+    intent, intent_executions = _run_intent("root", prompt, feedback)
+    plan, planner_executions = _run_root_planner(prompt, intent, feedback)
+    return ResolvedRootRequest(
+        intent=intent,
+        plan=plan,
+        adaptation=intent["adaptation"],
+        executions=[*intent_executions, *planner_executions],
+    )
+
+
+def revise_child_request(
+    prompt: str,
+    feedback: str,
+) -> ResolvedChildRequest:
+    intent, intent_executions = _run_intent("child", prompt, feedback)
+    tool_id, limit, planner_executions = _run_child_planner(
+        prompt,
+        intent,
+        feedback,
+    )
+    return ResolvedChildRequest(
+        intent=intent,
+        tool_id=tool_id,
+        limit=limit,
+        adaptation=intent["adaptation"],
+        prompt_from_year=intent["fromYear"],
+        prompt_to_year=intent["toYear"],
+        sort_direction=intent.get("sortDirection"),
+        executions=[*intent_executions, *planner_executions],
+    )
+
+
 def _validate_root_execution(
     output: Dict[str, Any],
     plan: RootPlan,
 ) -> None:
-    if isinstance(plan, CategoryRootPlan):
+    if isinstance(plan, RichRootPlan):
+        parameters: Dict[str, Any] = {
+            "fromYear": plan.from_year,
+            "toYear": plan.to_year,
+        }
+        if plan.limit is not None:
+            parameters["limit"] = plan.limit
+        if plan.sort_direction is not None:
+            parameters["sortDirection"] = plan.sort_direction
+        expected = {"executionTool": plan.tool_id, "parameters": parameters}
+    elif isinstance(plan, CategoryRootPlan):
         expected = {
             "executionTool": "research_fields",
             "parameters": {
                 "fromYear": plan.from_year,
                 "toYear": plan.to_year,
                 "limit": plan.limit,
+                "sortDirection": plan.sort_direction,
             },
         }
     elif isinstance(plan, ScatterRootPlan):
@@ -442,21 +765,61 @@ def _validate_root_execution(
                 "toYear": plan.to_year,
             },
         }
-    if output != expected:
-        raise AgentOutputError("Executor Agent returned an invalid Root command")
+    parameters = output.get("parameters")
+    normalized_parameters = (
+        {
+            key: value
+            for key, value in parameters.items()
+            if value is not None
+        }
+        if isinstance(parameters, dict)
+        else None
+    )
+    if (
+        output.get("executionTool") != expected["executionTool"]
+        or normalized_parameters != expected["parameters"]
+    ):
+        raise AgentOutputError(
+            "Executor Agent must return exactly this Root command: "
+            + json.dumps(expected, separators=(",", ":"))
+        )
 
 
 def _validate_child_execution(
     output: Dict[str, Any],
     tool_id: str,
     limit: Optional[int],
+    from_year: Optional[int] = None,
+    to_year: Optional[int] = None,
+    sort_direction: Optional[str] = None,
 ) -> None:
+    parameters: Dict[str, Any] = {} if limit is None else {"limit": limit}
+    if from_year is not None:
+        parameters.update({"fromYear": from_year, "toYear": to_year})
+    if sort_direction is not None:
+        parameters["sortDirection"] = sort_direction
     expected = {
         "executionTool": tool_id,
-        "parameters": {} if limit is None else {"limit": limit},
+        "parameters": parameters,
     }
-    if output != expected:
-        raise AgentOutputError("Executor Agent returned an invalid Child command")
+    supplied_parameters = output.get("parameters")
+    normalized_parameters = (
+        {
+            key: value
+            for key, value in supplied_parameters.items()
+            if value is not None
+        }
+        if isinstance(supplied_parameters, dict)
+        else None
+    )
+    if (
+        output.get("executionTool") != expected["executionTool"]
+        or normalized_parameters != expected["parameters"]
+    ):
+        raise AgentOutputError(
+            "Executor Agent must return exactly this Child command: "
+            + json.dumps(expected, separators=(",", ":"))
+        )
 
 
 def authorize_root_execution(
@@ -486,20 +849,37 @@ def authorize_root_execution(
 def authorize_child_execution(
     tool_id: str,
     limit: Optional[int],
+    *,
+    from_year: Optional[int] = None,
+    to_year: Optional[int] = None,
+    sort_direction: Optional[str] = None,
 ) -> List[AgentExecution]:
     executions: List[AgentExecution] = []
     feedback: Optional[str] = None
     for attempt in range(MAX_OUTPUT_REPAIRS + 1):
         payload: Dict[str, Any] = {
             "requestKind": "child",
-            "validatedPlan": child_plan_payload(tool_id, limit),
+            "validatedPlan": child_plan_payload(
+                tool_id,
+                limit,
+                from_year=from_year,
+                to_year=to_year,
+                sort_direction=sort_direction,
+            ),
         }
         if feedback:
             payload["validationFeedback"] = feedback
         execution = run_agent("academic-executor", payload)
         executions.append(execution)
         try:
-            _validate_child_execution(execution.output, tool_id, limit)
+            _validate_child_execution(
+                execution.output,
+                tool_id,
+                limit,
+                from_year,
+                to_year,
+                sort_direction,
+            )
             return executions
         except AgentOutputError as error:
             if attempt >= MAX_OUTPUT_REPAIRS:
@@ -509,11 +889,18 @@ def authorize_child_execution(
 
 
 def _validate_evaluation(output: Dict[str, Any]) -> Tuple[str, List[str], Optional[str]]:
-    if set(output) != {"verdict", "issues", "revisionInstruction"}:
+    if "verdict" not in output:
         raise AgentOutputError("Evaluator Agent returned an invalid schema")
-    verdict = output["verdict"]
-    issues = output["issues"]
-    revision_instruction = output["revisionInstruction"]
+    verdict_aliases = {
+        "approved": "pass",
+        "success": "pass",
+        "rejected": "fail",
+        "revision": "revise",
+        "needs_revision": "revise",
+    }
+    verdict = verdict_aliases.get(output["verdict"], output["verdict"])
+    issues = output.get("issues", [] if verdict == "pass" else None)
+    revision_instruction = output.get("revisionInstruction")
     if verdict not in {"pass", "revise", "fail"}:
         raise AgentOutputError("Evaluator Agent returned an invalid verdict")
     if issues is None and verdict == "pass":
@@ -529,6 +916,13 @@ def _validate_evaluation(output: Dict[str, Any]) -> Tuple[str, List[str], Option
             issues = []
         elif stripped_issue:
             issues = [stripped_issue]
+    if isinstance(issues, list):
+        normalized_issues: List[Any] = []
+        for issue in issues:
+            if isinstance(issue, dict):
+                issue = issue.get("message", issue.get("issue", issue.get("reason")))
+            normalized_issues.append(issue)
+        issues = normalized_issues
     if not isinstance(issues, list) or not all(
         isinstance(issue, str) and issue.strip() for issue in issues
     ):
@@ -572,6 +966,7 @@ def evaluate_creation(
             "validatedPlan": plan,
             "executionCommand": execution_command,
             "resultSummary": result_summary,
+            "linkedSelection": result_summary.get("selection"),
             "revisionAvailable": revision_available,
         }
         if feedback:

@@ -16,6 +16,9 @@ interface VegaBarChartProps {
     selection: CategorySelection | null,
     anchor: PointerPosition,
   ) => void
+  valueTitle?: string
+  valueFormat?: string
+  sortDirection?: 'asc' | 'desc'
 }
 
 function selectionFromSignal(value: unknown): CategorySelection | null {
@@ -34,6 +37,9 @@ export function VegaBarChart({
   onSelectionChange,
   onSelectionStart,
   onSelectionComplete,
+  valueTitle = 'Distinct publications',
+  valueFormat = ',d',
+  sortDirection = 'desc',
 }: VegaBarChartProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState(false)
@@ -85,21 +91,21 @@ export function VegaBarChart({
           field: 'label',
           type: 'nominal',
           title: null,
-          sort: '-x',
+          sort: sortDirection === 'asc' ? 'x' : '-x',
           axis: { labelLimit: 180 },
         },
         x: {
           field: 'value',
           type: 'quantitative',
-          title: 'Distinct publications',
+          title: valueTitle,
         },
         tooltip: [
           { field: 'label', type: 'nominal', title: 'Name' },
           {
             field: 'value',
             type: 'quantitative',
-            title: 'Publications',
-            format: ',d',
+            title: valueTitle,
+            format: valueFormat,
           },
         ],
       },
@@ -149,6 +155,9 @@ export function VegaBarChart({
     onSelectionComplete,
     onSelectionStart,
     selectionEnabled,
+    sortDirection,
+    valueFormat,
+    valueTitle,
   ])
 
   if (error) return <p className="chart-error">The chart could not be rendered.</p>
