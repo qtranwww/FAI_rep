@@ -44,16 +44,19 @@ function selectionFromSignal(
     return null
   }
 
-  const nearestYear = (value: number) =>
-    years.reduce((nearest, year) =>
-      Math.abs(year - value) < Math.abs(nearest - value) ? year : nearest,
-    )
-  const firstYear = nearestYear(range[0])
-  const secondYear = nearestYear(range[1])
+  const lowerBound = Math.min(range[0], range[1])
+  const upperBound = Math.max(range[0], range[1])
+  const selectedYears = years.filter(
+    (year) => year >= lowerBound && year <= upperBound,
+  )
+
+  if (selectedYears.length === 0) {
+    return null
+  }
 
   return {
-    startYear: Math.min(firstYear, secondYear),
-    endYear: Math.max(firstYear, secondYear),
+    startYear: Math.min(...selectedYears),
+    endYear: Math.max(...selectedYears),
   }
 }
 

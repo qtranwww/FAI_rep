@@ -45,13 +45,16 @@ function yearSelectionFromSignal(
   const range = ranges[0]
   const years = data.map((datum) => Number(datum.key)).filter(Number.isFinite)
   if (!range || range.length < 2 || years.length === 0) return null
-  const nearestYear = (candidate: number) =>
-    years.reduce((nearest, year) =>
-      Math.abs(year - candidate) < Math.abs(nearest - candidate) ? year : nearest,
-    )
-  const first = nearestYear(range[0])
-  const second = nearestYear(range[1])
-  return { startYear: Math.min(first, second), endYear: Math.max(first, second) }
+  const lowerBound = Math.min(range[0], range[1])
+  const upperBound = Math.max(range[0], range[1])
+  const selectedYears = years.filter(
+    (year) => year >= lowerBound && year <= upperBound,
+  )
+  if (selectedYears.length === 0) return null
+  return {
+    startYear: Math.min(...selectedYears),
+    endYear: Math.max(...selectedYears),
+  }
 }
 
 export function VegaBarChart({
