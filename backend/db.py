@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from getpass import getpass
+import os
 from pathlib import Path
 from typing import Iterator
 
@@ -20,12 +21,15 @@ class DatabaseConfig:
 
 @lru_cache(maxsize=1)
 def read_database_config() -> DatabaseConfig:
+    password = os.environ.get("MYSQL_PASSWORD")
+    if password is None:
+        password = getpass("MySQL root password: ")
     return DatabaseConfig(
         host="127.0.0.1",
         port=3306,
         database="fsu_openalex",
         user="root",
-        password=getpass("MySQL root password: "),
+        password=password,
     )
 
 

@@ -1,0 +1,578 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from backend.agent_runtime import run_harness
+from backend.analytics_compiler import compile_lineage_query, compile_plan
+from backend.canvas_mcp_server import TOOLS
+from backend.canonical_plan import canonical_plan_from_dict
+from backend.artifact_engine import filter_children
+from backend.field_resolver import resolve_operation_values
+from backend.harness_engine import (
+    execute_draft,
+    finalize_run,
+    planning_task,
+    save_draft,
+    set_chart,
+    submit_operations,
+    submit_evaluation,
+    validate_draft,
+)
+from backend.harness_store import create_run, get_events, get_run, update_run
+from backend.operation_plan import assemble_operations
+
+
+def annual_plan():
+    return {
+        "planVersion": 2,
+        "scope": {"kind": "works", "artifact_id": None},
+        "grain": "group",
+        "dimensions": [{"field": "publication_year", "alias": "year"}],
+        "measures": [
+            {"measure": "work_count", "aggregation": "count_distinct", "alias": "works"}
+        ],
+        "relationships": [],
+        "predicates": [
+            {"field": "publication_year", "operator": "between", "value": [2020, 2025]}
+        ],
+        "having": [],
+        "sort": [{"field": "year", "direction": "asc"}],
+        "limit": None,
+        "population": None,
+        "visualization": {
+            "chart_type": "line",
+            "encodings": {"x": "year", "y": "works"},
+            "selection_fields": ["year"],
+        },
+        "linkedSelection": None,
+    }
+
+
+def annual_operations():
+    return {
+        "dimensions": [{"field": "publication_year"}],
+        "metrics": [
+            {"measure": "work_count", "aggregation": "count_distinct"}
+        ],
+        "filters": [
+            {"field": "publication_year", "operator": "between", "value": [2020, 2025]}
+        ],
+        "sort": [{"by": "publication_year", "direction": "asc"}],
+    }
+
+
+class HarnessTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.store_patch = patch(
+            "backend.harness_store.STORE_PATH",
+            Path(self.directory.name) / "runs.sqlite3",
+        )
+        self.store_patch.start()
+
+    def tearDown(self):
+        self.store_patch.stop()
+        self.directory.cleanup()
+
+    def test_planner_writes_authoritative_shared_state_and_validates(self):
+        run_id = create_run(
+            "root", "publications per year",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        result = save_draft(run_id, annual_plan(), "planner")
+        validation = validate_draft(run_id, "planner")
+        self.assertTrue(result["ok"])
+        self.assertEqual(get_run(run_id)["status"], "planned")
+        self.assertEqual(validation["resultFields"][1]["id"], "works")
+        self.assertEqual(
+            [event["action"] for event in get_events(run_id)],
+            ["run_created", "save_draft", "validate_draft"],
+        )
+
+    def test_compact_operations_supply_internal_plan_mechanics(self):
+        run_id = create_run(
+            "root", "publications per year",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        result = submit_operations(run_id, annual_operations(), "planner")
+        draft = get_run(run_id)["draft"]
+        self.assertTrue(result["ok"])
+        self.assertNotIn("plan", result)
+        self.assertEqual(draft["planVersion"], 2)
+        self.assertEqual(draft["grain"], "group")
+        self.assertEqual(draft["dimensions"][0]["alias"], "publication_year")
+        self.assertEqual(draft["visualization"]["chart_type"], "line")
+        self.assertEqual(draft["visualization"]["selection_fields"], ["publication_year"])
+        self.assertEqual(
+            [event["action"] for event in get_events(run_id)],
+            ["run_created", "submit_operations"],
+        )
+
+    def test_compound_operations_preserve_filter_ranking_and_relationship(self):
+        run_id = create_run(
+            "root", "top authors by citations in 2022",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(
+            run_id,
+            {
+                "dimensions": [{"field": "author"}],
+                "metrics": [
+                    {"measure": "citation", "aggregation": "sum", "ref": "citations"}
+                ],
+                "filters": [
+                    {"field": "publication_year", "operator": "eq", "value": 2022},
+                    {
+                        "field": "authorship.is_fsu_affiliated", "operator": "eq",
+                        "value": True,
+                    },
+                ],
+                "having": [{"metric": "citations", "operator": "gt", "value": 0}],
+                "sort": [{"by": "citations", "direction": "desc"}],
+                "limit": 7,
+            },
+            "planner",
+        )
+        draft = get_run(run_id)["draft"]
+        self.assertIn("authorship", draft["relationships"])
+        self.assertEqual(draft["predicates"][0]["value"], 2022)
+        self.assertEqual(draft["predicates"][1]["source"], "relationship")
+        self.assertEqual(draft["having"][0]["measure_alias"], "citations")
+        self.assertEqual(draft["sort"], [{"field": "citations", "direction": "desc"}])
+        self.assertEqual(draft["limit"], 7)
+
+    def test_top_n_author_ranking_does_not_derive_single_author_population(self):
+        plan = assemble_operations(
+            {
+                "dimensions": [{"field": "author"}],
+                "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+                "filters": [
+                    {"field": "authorship.is_fsu_affiliated", "operator": "eq", "value": True}
+                ],
+                "sort": [{"by": "work_count", "direction": "desc"}],
+                "limit": 10,
+            },
+            scope={"kind": "works", "artifact_id": None},
+            linked_selection=None,
+            run_kind="root",
+        )
+        compiled = compile_plan(plan)
+        self.assertIsNone(plan.population)
+        self.assertNotIn("selected_population", compiled.sql)
+        self.assertIn("COUNT(DISTINCT scope.work_id)", compiled.sql)
+        self.assertIn("ORDER BY work_count DESC", compiled.sql)
+        self.assertIn("LIMIT 10", compiled.sql)
+
+    def test_single_ranked_author_population_is_work_level_and_has_lineage(self):
+        plan = assemble_operations(
+            {
+                "dimensions": [
+                    {"field": "publication"}, {"field": "publication_year"}
+                ],
+                "metrics": [{"measure": "citation", "aggregation": "raw"}],
+                "derived_population": {
+                    "operation": "single_ranked_fsu_author", "direction": "desc"
+                },
+            },
+            scope={"kind": "works", "artifact_id": None},
+            linked_selection=None,
+            run_kind="root",
+        )
+        compiled = compile_plan(plan)
+        lineage = compile_lineage_query(plan)
+        self.assertIsNotNone(plan.population)
+        for sql in (compiled.sql, lineage.sql):
+            self.assertIn("selected_population", sql)
+            self.assertIn("relation.is_fsu_affiliated = TRUE", sql)
+            self.assertIn("LIMIT 1", sql)
+
+    def test_single_author_population_cannot_masquerade_as_top_n_ranking(self):
+        with self.assertRaisesRegex(ValueError, "cannot rank an author result dimension"):
+            assemble_operations(
+                {
+                    "dimensions": [{"field": "author"}],
+                    "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+                    "sort": [{"by": "work_count", "direction": "desc"}],
+                    "limit": 10,
+                    "derived_population": {"operation": "single_ranked_fsu_author"},
+                },
+                scope={"kind": "works", "artifact_id": None},
+                linked_selection=None,
+                run_kind="root",
+            )
+
+    @patch("backend.field_resolver.read_database_config", return_value=object())
+    @patch("backend.field_resolver.connect")
+    def test_research_field_name_resolves_and_compiles_as_scope_membership(
+        self, connect, _config
+    ):
+        class Cursor:
+            def execute(self, sql, parameters):
+                self.sql = sql; self.parameters = parameters
+            def fetchall(self):
+                return [{"openalex_id": "fields/17", "display_name": "Computer Science"}]
+            def close(self): pass
+
+        class Connection:
+            def cursor(self, **_kwargs): self.current = Cursor(); return self.current
+            def __enter__(self): return self
+            def __exit__(self, *_args): pass
+
+        connect.return_value = Connection()
+        operations = resolve_operation_values(
+            {
+                "dimensions": [{"field": "author"}],
+                "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+                "filters": [
+                    {"field": "research_field", "operator": "eq", "value": "Computer Science"},
+                    {"field": "authorship.is_fsu_affiliated", "operator": "eq", "value": True},
+                ],
+                "sort": [{"by": "work_count", "direction": "desc"}],
+                "limit": 10,
+            }
+        )
+        plan = assemble_operations(
+            operations,
+            scope={"kind": "root_membership", "artifact_id": "root-1"},
+            linked_selection={"startYear": 2021, "endYear": 2023},
+            run_kind="child",
+        )
+        compiled = compile_plan(plan)
+        self.assertEqual(plan.predicates[0].value, "fields/17")
+        self.assertIn("scope.artifact_id = %s", compiled.sql)
+        self.assertIn("EXISTS (SELECT 1 FROM work_primary_fields", compiled.sql)
+        self.assertIn("scope_field.field_id IN (%s)", compiled.sql)
+        self.assertIn("root-1", compiled.parameters)
+        self.assertIn("fields/17", compiled.parameters)
+
+    @patch("backend.field_resolver.read_database_config", return_value=object())
+    @patch("backend.field_resolver.connect")
+    def test_research_field_resolution_rejects_unknown_and_ambiguous(
+        self, connect, _config
+    ):
+        class Cursor:
+            rows = []
+            def execute(self, *_args): pass
+            def fetchall(self): return list(self.rows)
+            def close(self): pass
+
+        cursor = Cursor()
+        class Connection:
+            def cursor(self, **_kwargs): return cursor
+            def __enter__(self): return self
+            def __exit__(self, *_args): pass
+        connect.return_value = Connection()
+        request = {
+            "dimensions": [{"field": "author"}],
+            "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+            "filters": [{"field": "research_field", "operator": "eq", "value": "Unknown"}],
+        }
+        with self.assertRaisesRegex(ValueError, "Unknown research field"):
+            resolve_operation_values(request)
+        cursor.rows = [
+            {"openalex_id": "fields/1", "display_name": "Shared"},
+            {"openalex_id": "fields/2", "display_name": "Shared"},
+        ]
+        request["filters"][0]["value"] = "Shared"
+        with self.assertRaisesRegex(ValueError, "Ambiguous research field"):
+            resolve_operation_values(request)
+
+    def test_replacement_selection_preserves_fixed_research_field_filter(self):
+        plan = assemble_operations(
+            {
+                "dimensions": [{"field": "author"}],
+                "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+                "filters": [
+                    {
+                        "field": "research_field", "operator": "eq",
+                        "value": "fields/17", "source": "relationship",
+                    }
+                ],
+            },
+            scope={"kind": "root_membership", "artifact_id": "root-1"},
+            linked_selection={"startYear": 2020, "endYear": 2021},
+            run_kind="child",
+        )
+        replaced = canonical_plan_from_dict(
+            {**plan.to_dict(), "linkedSelection": {"startYear": 2024, "endYear": 2025}},
+            trusted_scope_id="root-1",
+        )
+        self.assertEqual(replaced.predicates, plan.predicates)
+        self.assertEqual(replaced.linked_selection, {"startYear": 2024, "endYear": 2025})
+
+    def test_compact_child_cannot_override_scope_or_selection(self):
+        run_id = create_run(
+            "child", "publications per year",
+            {
+                "scope": {"kind": "root_membership", "artifact_id": "root-1"},
+                "linkedSelection": {"startYear": 2022, "endYear": 2023},
+            },
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        draft = get_run(run_id)["draft"]
+        self.assertEqual(draft["scope"], {"kind": "root_membership", "artifact_id": "root-1"})
+        self.assertEqual(draft["linkedSelection"], {"startYear": 2022, "endYear": 2023})
+        self.assertEqual(draft["visualization"]["selection_fields"], [])
+
+    def test_percentage_supports_explicit_denominator_semantics(self):
+        run_id = create_run(
+            "root", "open access proportions",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(
+            run_id,
+            {
+                "dimensions": [{"field": "open_access_status"}],
+                "metrics": [
+                    {"measure": "open_access_percentage", "aggregation": "percentage"}
+                ],
+                "chart": "donut",
+            },
+            "planner",
+        )
+        compiled = compile_plan(canonical_plan_from_dict(get_run(run_id)["draft"]))
+        self.assertIn("OVER ()", compiled.sql)
+
+    def test_invalid_operation_recovery_is_bounded(self):
+        run_id = create_run(
+            "root", "bad request",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        invalid = {
+            "dimensions": [{"field": "publisher"}],
+            "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+        }
+        for _ in range(3):
+            with self.assertRaisesRegex(ValueError, "Unsupported dimension"):
+                submit_operations(run_id, invalid, "planner")
+        with self.assertRaisesRegex(ValueError, "budget exhausted"):
+            submit_operations(run_id, annual_operations(), "planner")
+        self.assertEqual(get_run(run_id)["status"], "created")
+
+    def test_server_imposes_scope_and_linked_selection(self):
+        run_id = create_run(
+            "child", "annual works",
+            {
+                "scope": {"kind": "root_membership", "artifact_id": "root-1"},
+                "linkedSelection": {"startYear": 2022, "endYear": 2023},
+            },
+        )
+        malicious = annual_plan()
+        malicious["scope"] = {"kind": "works", "artifact_id": None}
+        malicious["linkedSelection"] = None
+        saved = save_draft(run_id, malicious, "planner")["plan"]
+        self.assertEqual(saved["scope"]["kind"], "root_membership")
+        self.assertEqual(saved["scope"]["artifact_id"], "root-1")
+        self.assertEqual(saved["linkedSelection"], {"startYear": 2022, "endYear": 2023})
+
+    def test_compiler_keeps_composable_operations_parameterized(self):
+        plan = annual_plan()
+        plan["dimensions"] = [
+            {
+                "field": "citation_bin", "alias": "citation_range",
+                "bin_edges": [0, 1, 11, 51, 101],
+            }
+        ]
+        plan["sort"] = []
+        plan["visualization"] = {
+            "chart_type": "bar",
+            "encodings": {
+                "key": "citation_range", "label": "citation_range", "value": "works"
+            },
+            "selection_fields": ["citation_range"],
+        }
+        compiled = compile_plan(canonical_plan_from_dict(plan))
+        self.assertIn("CASE", compiled.sql)
+        self.assertNotIn("2020", compiled.sql)
+        self.assertIn(2020, compiled.parameters)
+        self.assertIn("101+", compiled.parameters)
+
+    def test_mcp_surface_is_role_specific_and_has_no_arbitrary_sql(self):
+        names = {tool["name"] for tool in TOOLS}
+        self.assertIn("planner_submit_operations", names)
+        self.assertIn("executor_execute", names)
+        self.assertIn("orchestrator_finalize", names)
+        self.assertNotIn("planner_save_draft", names)
+        self.assertNotIn("planner_validate_draft", names)
+        self.assertNotIn("run_sql", names)
+
+    def test_executor_is_direct_and_specialists_are_conditional(self):
+        config = json.loads(
+            (Path(__file__).resolve().parents[2] / "opencode.jsonc").read_text(encoding="utf-8")
+        )
+        executor = config["agents"]["canvas-executor"]
+        allowed = {
+            item["action"] for item in executor["permissions"]
+            if item["effect"] == "allow"
+        }
+        self.assertIn("canvas_executor_execute", allowed)
+        self.assertIn("chartReviewNeeded", executor["system"])
+        self.assertNotIn("After it succeeds, delegate", executor["system"])
+
+    def test_chart_refinement_reuses_unchanged_candidate(self):
+        run_id = create_run(
+            "root", "annual works",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        save_draft(run_id, annual_plan(), "planner")
+        candidate = {"rows": [{"year": 2020, "works": 1}], "lineage": []}
+        update_run(run_id, status="executed", candidate=candidate)
+        set_chart(
+            run_id, "bar",
+            {"key": "year", "label": "year", "value": "works"},
+            ["year"], "visualizer",
+        )
+        self.assertEqual(get_run(run_id)["candidate"], candidate)
+
+    def test_chart_only_revision_reuses_candidate_and_clears_stale_evaluation(self):
+        run_id = create_run(
+            "root", "annual works",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        save_draft(run_id, annual_plan(), "planner")
+        candidate = {"rows": [{"year": 2020, "works": 1}], "lineage": []}
+        update_run(run_id, status="executed", candidate=candidate)
+        submit_evaluation(
+            run_id, "revise", ["Use a bar chart"], "Change only the chart", "evaluator"
+        )
+        set_chart(
+            run_id, "bar",
+            {"key": "year", "label": "year", "value": "works"},
+            ["year"], "visualizer",
+        )
+        revised = get_run(run_id)
+        self.assertEqual(revised["status"], "visualized")
+        self.assertEqual(revised["candidate"], candidate)
+        self.assertIsNone(revised["evaluation"])
+
+    def test_lifecycle_blocks_early_finalization_and_bounds_revision(self):
+        run_id = create_run(
+            "root", "question",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        with self.assertRaisesRegex(ValueError, "accepted"):
+            finalize_run(run_id, "orchestrator")
+        update_run(run_id, status="executed", candidate={"rows": [{"x": 1}]})
+        first = submit_evaluation(run_id, "revise", ["wrong measure"], "change measure", "evaluator")
+        self.assertEqual(first["decision"], "revise")
+        update_run(run_id, status="executed")
+        second = submit_evaluation(run_id, "revise", ["still wrong"], "retry", "evaluator")
+        self.assertEqual(second["decision"], "reject")
+        self.assertIn("bounded revision", second["issues"][-1])
+
+    @patch("backend.harness_engine.execute_candidate")
+    def test_revision_packet_requires_changed_plan_and_evaluates_fresh_candidate(
+        self, execute_candidate
+    ):
+        execute_candidate.return_value = {
+            "_rows": [{"publication_year": 2021, "work_count": 5}],
+            "_lineage": [("2021", "W1")],
+            "resultFields": [
+                {"id": "publication_year", "type": "integer", "role": "dimension"},
+                {"id": "work_count", "type": "number", "role": "measure"},
+            ],
+            "rowCount": 1,
+            "effectiveScopeCount": 5,
+            "rootScopeCount": 5,
+            "contributingWorkCount": 1,
+            "scopeContained": True,
+            "lineageValidated": True,
+            "sql": "SELECT parameterized",
+            "parameters": [2020, 2025],
+            "elapsedMs": 1.5,
+        }
+        run_id = create_run(
+            "root", "annual publications",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        execute_draft(run_id, "executor")
+        first_plan_ref = get_run(run_id)["candidate"]["planRef"]
+        submit_evaluation(
+            run_id, "revise", ["Year range must begin in 2021"],
+            "Change the explicit year filter to 2021-2025", "evaluator",
+        )
+        task = planning_task(run_id)
+        self.assertEqual(task["revision"]["currentOperations"]["filters"][0]["value"], [2020, 2025])
+        self.assertEqual(task["revision"]["candidateSummary"]["planRef"], first_plan_ref)
+        self.assertEqual(task["revision"]["issues"], ["Year range must begin in 2021"])
+        self.assertIn("2021-2025", task["revision"]["instruction"])
+        with self.assertRaisesRegex(ValueError, "revision is a no-op"):
+            submit_operations(run_id, annual_operations(), "planner")
+
+        corrected = annual_operations()
+        corrected["filters"][0]["value"] = [2021, 2025]
+        result = submit_operations(run_id, corrected, "planner")
+        self.assertIn("predicates", result["revisionChanges"])
+        cleared = get_run(run_id)
+        self.assertEqual(cleared["status"], "planned")
+        self.assertIsNone(cleared["candidate"])
+        self.assertIsNone(cleared["evaluation"])
+        execute_draft(run_id, "executor")
+        fresh = get_run(run_id)["candidate"]
+        self.assertNotEqual(fresh["planRef"], first_plan_ref)
+        accepted = submit_evaluation(run_id, "accept", [], None, "evaluator")
+        self.assertEqual(accepted["decision"], "accept")
+
+    def test_rejected_candidate_cannot_finalize_or_create_artifact(self):
+        run_id = create_run(
+            "root", "question",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        update_run(run_id, status="executed", candidate={"rows": [{"x": 1}]})
+        submit_evaluation(run_id, "reject", ["unsupported semantics"], None, "evaluator")
+        with self.assertRaisesRegex(ValueError, "accepted"):
+            finalize_run(run_id, "orchestrator")
+        self.assertIsNone(get_run(run_id)["artifact"])
+
+    @patch("backend.artifact_engine.read_database_config", return_value=object())
+    @patch("backend.artifact_engine.root_context")
+    @patch("backend.artifact_engine.connect")
+    def test_filtering_no_children_is_agent_free(self, connect, root_context, _config):
+        root_context.return_value = {
+            "linkedSelection": {"startYear": 2020, "endYear": 2025},
+            "datasetAvailability": {"work_count": 10},
+        }
+
+        class Cursor:
+            def execute(self, *_args): pass
+            def fetchall(self): return []
+            def close(self): pass
+
+        class Connection:
+            def cursor(self, **_kwargs): return Cursor()
+            def commit(self): pass
+            def __enter__(self): return self
+            def __exit__(self, *_args): pass
+
+        connect.return_value = Connection()
+        result = filter_children("root-1", {"startYear": 2020, "endYear": 2025})
+        self.assertEqual(result["children"], [])
+        self.assertEqual(result["diagnostics"]["agentDelegations"], 0)
+        self.assertEqual(result["diagnostics"]["toolCallCount"], 0)
+
+    @patch("backend.agent_runtime.shutil.which", return_value="opencode")
+    @patch("backend.agent_runtime.subprocess.run")
+    def test_runtime_uses_stdin_and_state_not_agent_json(self, run, _which):
+        run.return_value = subprocess.CompletedProcess(
+            [], 0,
+            stdout="\n".join(
+                [
+                    json.dumps({"type": "tool_use", "sessionID": "s1", "part": {"tool": "subagent"}}),
+                    json.dumps({"type": "text", "sessionID": "s1", "part": {"type": "text", "text": "finalized"}}),
+                ]
+            ),
+            stderr="",
+        )
+        result = run_harness("run-1", database_password="secret")
+        self.assertEqual(run.call_args.kwargs["input"], "run_id: run-1")
+        self.assertEqual(run.call_args.kwargs["env"]["MYSQL_PASSWORD"], "secret")
+        self.assertEqual(result.tool_calls, ("subagent",))
+        self.assertEqual(result.text, "finalized")
+
+
+if __name__ == "__main__":
+    unittest.main()

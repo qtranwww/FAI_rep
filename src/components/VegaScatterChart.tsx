@@ -33,29 +33,44 @@ function selectionFromSignal(
   const ranges = Object.values(record)
     .map(numericRange)
     .filter((range): range is number[] => range !== null)
-  const yearRange = numericRange(record.publicationYear) ?? ranges[0]
-  const citationRange = numericRange(record.citationCount) ?? ranges[1]
-  if (!yearRange || !citationRange) return null
+  const explicitYearRange = numericRange(record.publicationYear)
+  const explicitCitationRange = numericRange(record.citationCount)
+  const yearRange = explicitYearRange ?? (
+    explicitCitationRange ? null : ranges[0]
+  )
+  const citationRange = explicitCitationRange ?? (
+    explicitYearRange ? ranges[1] : ranges.length > 1 ? ranges[1] : null
+  )
+  if (!yearRange && !citationRange) return null
 
-  const startYear = Math.ceil(Math.min(yearRange[0], yearRange[1]))
-  const endYear = Math.floor(Math.max(yearRange[0], yearRange[1]))
-  const minCitations = Math.max(
-    0,
-    Math.ceil(Math.min(citationRange[0], citationRange[1])),
-  )
-  const maxCitations = Math.floor(
-    Math.max(citationRange[0], citationRange[1]),
-  )
-  if (startYear > endYear || minCitations > maxCitations) return null
-  const selection = { startYear, endYear, minCitations, maxCitations }
+  const selection: Record<string, number> = {}
+  if (yearRange) {
+    selection.startYear = Math.ceil(Math.min(yearRange[0], yearRange[1]))
+    selection.endYear = Math.floor(Math.max(yearRange[0], yearRange[1]))
+    if (selection.startYear > selection.endYear) return null
+  }
+  if (citationRange) {
+    selection.minCitations = Math.max(
+      0,
+      Math.ceil(Math.min(citationRange[0], citationRange[1])),
+    )
+    selection.maxCitations = Math.floor(
+      Math.max(citationRange[0], citationRange[1]),
+    )
+    if (selection.minCitations > selection.maxCitations) return null
+  }
   const containsPoint = data.some(
     (datum) =>
-      datum.publicationYear >= startYear &&
-      datum.publicationYear <= endYear &&
-      datum.citationCount >= minCitations &&
-      datum.citationCount <= maxCitations,
+      (!yearRange || (
+        datum.publicationYear >= selection.startYear &&
+        datum.publicationYear <= selection.endYear
+      )) &&
+      (!citationRange || (
+        datum.citationCount >= selection.minCitations &&
+        datum.citationCount <= selection.maxCitations
+      )),
   )
-  return containsPoint ? selection : null
+  return containsPoint ? selection as unknown as ScatterSelection : null
 }
 
 export function VegaScatterChart({
@@ -75,13 +90,20 @@ export function VegaScatterChart({
     let result: Result | undefined
     let disposed = false
     let selecting = false
+    let selectionMode: 'combined' | 'citation' = 'combined'
     let latestSelection: ScatterSelection | null = null
-    const selectionListener = (_name: string, value: unknown) => {
+    const selectionListener = (name: string, value: unknown) => {
+      if (
+        (selectionMode === 'citation' && name !== 'citationBrush') ||
+        (selectionMode === 'combined' && name !== 'scatterBrush')
+      ) return
       latestSelection = selectionFromSignal(value, data)
       onSelectionChange?.(latestSelection)
     }
-    const handlePointerDown = () => {
+    const handlePointerDown = (event: PointerEvent) => {
       selecting = true
+      selectionMode = event.shiftKey ? 'citation' : 'combined'
+      latestSelection = null
       onSelectionStart?.()
     }
     const handlePointerUp = (event: PointerEvent) => {
@@ -104,7 +126,19 @@ export function VegaScatterChart({
             params: [
               {
                 name: 'scatterBrush',
-                select: { type: 'interval', encodings: ['x', 'y'] },
+                select: {
+                  type: 'interval',
+                  encodings: ['x', 'y'],
+                  on: '[pointerdown[!event.shiftKey], window:pointerup] > window:pointermove!',
+                },
+              },
+              {
+                name: 'citationBrush',
+                select: {
+                  type: 'interval',
+                  encodings: ['y'],
+                  on: '[pointerdown[event.shiftKey], window:pointerup] > window:pointermove!',
+                },
               },
             ],
           }
@@ -182,6 +216,7 @@ export function VegaScatterChart({
         result = embedResult
         if (selectionEnabled) {
           result.view.addSignalListener('scatterBrush', selectionListener)
+          result.view.addSignalListener('citationBrush', selectionListener)
         }
       })
       .catch((caughtError: unknown) => {
@@ -195,6 +230,7 @@ export function VegaScatterChart({
       window.removeEventListener('pointerup', handlePointerUp)
       if (result && selectionEnabled) {
         result.view.removeSignalListener('scatterBrush', selectionListener)
+        result.view.removeSignalListener('citationBrush', selectionListener)
       }
       result?.finalize()
     }
@@ -207,5 +243,11 @@ export function VegaScatterChart({
   ])
 
   if (error) return <p className="chart-error">The chart could not be rendered.</p>
-  return <div ref={containerRef} className="vega-chart" />
+  return (
+    <div
+      ref={containerRef}
+      className="vega-chart"
+      title={selectionEnabled ? 'Drag to select; Shift+drag selects citations only.' : undefined}
+    />
+  )
 }

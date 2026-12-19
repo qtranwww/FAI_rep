@@ -119,10 +119,12 @@ export function VegaLineChart({
       mark: {
         type: 'line',
         point: { filled: true, size: 96, cursor: 'crosshair' },
-        color: '#376752',
         strokeWidth: 2.5,
       },
       encoding: {
+        color: data.some((datum) => typeof datum.series === 'string')
+          ? { field: 'series', type: 'nominal', title: null }
+          : { value: '#376752' },
         x: {
           field: 'year',
           type: 'quantitative',
@@ -144,6 +146,9 @@ export function VegaLineChart({
             title: valueTitle,
             format: valueFormat,
           },
+          ...(data.some((datum) => typeof datum.series === 'string')
+            ? [{ field: 'series', type: 'nominal' as const, title: 'Series' }]
+            : []),
         ],
       },
       config: {

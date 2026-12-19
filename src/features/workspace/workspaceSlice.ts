@@ -6,7 +6,6 @@ import {
 import type {
   AnalysisArtifact,
   AnalysisSelection,
-  AnalysisToolId,
   ChildAnalysisResponse,
   EffectiveParameters,
   FilterAnalysisResponse,
@@ -32,37 +31,6 @@ export const createRootAnalysis = createAsyncThunk<
     }
     if (!response.ok) {
       return rejectWithValue(body.message ?? 'Root analysis failed.')
-    }
-    return body
-  } catch {
-    return rejectWithValue(
-      'Cannot reach the Flask API. Start the backend and try again.',
-    )
-  }
-})
-
-interface ToolRequest {
-  rootArtifactId: string
-  toolId: AnalysisToolId
-  selection: AnalysisSelection | null
-}
-
-export const runAnalysisTool = createAsyncThunk<
-  ChildAnalysisResponse,
-  ToolRequest,
-  { rejectValue: string }
->('workspace/runAnalysisTool', async (request, { rejectWithValue }) => {
-  try {
-    const response = await fetch('/api/analyses/tools', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    })
-    const body = (await response.json()) as ChildAnalysisResponse & {
-      message?: string
-    }
-    if (!response.ok) {
-      return rejectWithValue(body.message ?? 'Analysis tool failed.')
     }
     return body
   } catch {
@@ -178,7 +146,10 @@ function selectionLabel(selection: AnalysisSelection | null): string {
     return `${selection.categoryKeys.length} categories`
   }
   if ('minCitations' in selection) {
-    return `${selection.startYear}-${selection.endYear}, ${selection.minCitations}-${selection.maxCitations} citations`
+    const yearLabel = 'startYear' in selection
+      ? `${selection.startYear}-${selection.endYear}, `
+      : ''
+    return `${yearLabel}${selection.minCitations}-${selection.maxCitations} citations`
   }
   return `${selection.startYear}-${selection.endYear}`
 }
@@ -260,6 +231,7 @@ const workspaceSlice = createSlice({
           position: { x: 120, y: 80 },
           linkedSelection: null,
           data: action.payload.data,
+          result: action.payload.result,
           provenance: action.payload.provenance,
         }
         state.rootStatus = 'idle'
@@ -271,48 +243,6 @@ const workspaceSlice = createSlice({
       .addCase(createRootAnalysis.rejected, (state, action) => {
         state.rootStatus = 'idle'
         addHistory(state, 'error', action.payload ?? 'Root analysis failed.')
-      })
-      .addCase(runAnalysisTool.pending, (state, action) => {
-        if (state.toolStatus === 'loading') return
-        state.toolStatus = 'loading'
-        state.selectionAnchor = null
-        const label =
-          action.meta.arg.toolId === 'author_productivity'
-            ? 'Authors'
-            : 'Research fields'
-        const scope = selectionLabel(action.meta.arg.selection)
-        addHistory(state, 'question', `Tool Test: ${label} / ${scope}`)
-      })
-      .addCase(runAnalysisTool.fulfilled, (state, action) => {
-        if (!state.root) {
-          state.toolStatus = 'idle'
-          return
-        }
-        const child: AnalysisArtifact = {
-          id: action.payload.nodeId,
-          serverArtifactId: action.payload.artifactId,
-          kind: 'child',
-          parentId: state.root.id,
-          title: action.payload.title,
-          description: action.payload.description,
-          sourceLabel: action.payload.sourceLabel,
-          prompt: `Tool: ${action.payload.plan.toolId}`,
-          plan: action.payload.plan,
-          diagnostics: action.payload.diagnostics,
-          position: getChildPosition(state.root.position, state.children.length),
-          linkedSelection: action.payload.linkedSelection,
-          data: action.payload.data,
-        }
-        state.children.push(child)
-        state.effectiveParameters[child.id] = {
-          linkedSelection: child.linkedSelection,
-        }
-        state.toolStatus = 'idle'
-        addHistory(state, 'success', `Created ${child.id}; validation passed.`)
-      })
-      .addCase(runAnalysisTool.rejected, (state, action) => {
-        state.toolStatus = 'idle'
-        addHistory(state, 'error', action.payload ?? 'Analysis tool failed.')
       })
       .addCase(createChildAnalysis.pending, (state, action) => {
         if (state.toolStatus === 'loading') return
@@ -340,6 +270,7 @@ const workspaceSlice = createSlice({
           position: getChildPosition(state.root.position, state.children.length),
           linkedSelection: action.payload.linkedSelection,
           data: action.payload.data,
+          result: action.payload.result,
         }
         state.children.push(child)
         state.effectiveParameters[child.id] = {
@@ -366,6 +297,15 @@ const workspaceSlice = createSlice({
         )
       })
       .addCase(applyFiltering.fulfilled, (state, action) => {
+        state.filterStatus = 'idle'
+        if (action.payload.children.length === 0) {
+          addHistory(
+            state,
+            'success',
+            action.payload.message ?? 'No child analyses were available; nothing changed.',
+          )
+          return
+        }
         const updates = new Map(
           action.payload.children.map((child) => [child.artifactId, child]),
         )
@@ -384,15 +324,16 @@ const workspaceSlice = createSlice({
             diagnostics: update.diagnostics,
             linkedSelection: { ...update.linkedSelection },
             data: update.data,
+            result: update.result,
           }
         })
         state.lastAppliedFilter = { ...action.payload.selection }
-        state.filterStatus = 'idle'
         const diagnostics = action.payload.diagnostics
         addHistory(
           state,
           'success',
-          `Filtered ${diagnostics.childCount} child analyses in ${diagnostics.elapsedMs} ms; model calls: ${diagnostics.modelCalls}.`,
+          action.payload.message ??
+            `Filtered ${diagnostics.childCount} child analyses in ${diagnostics.elapsedMs} ms; agent invocations: ${diagnostics.agentInvocations}.`,
         )
       })
       .addCase(applyFiltering.rejected, (state, action) => {

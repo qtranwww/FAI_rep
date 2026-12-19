@@ -2,18 +2,19 @@ import { useEffect, useRef, useState } from 'react'
 import embed, { type Result } from 'vega-embed'
 import type { TopLevelSpec } from 'vega-lite'
 import type {
+  AnalysisSelection,
   CategoryDatum,
-  CategorySelection,
   PointerPosition,
 } from '../features/workspace/types'
 
 interface VegaBarChartProps {
   data: CategoryDatum[]
   selectionEnabled?: boolean
-  onSelectionChange?: (selection: CategorySelection | null) => void
+  selectionMode?: 'category' | 'year'
+  onSelectionChange?: (selection: AnalysisSelection | null) => void
   onSelectionStart?: () => void
   onSelectionComplete?: (
-    selection: CategorySelection | null,
+    selection: AnalysisSelection | null,
     anchor: PointerPosition,
   ) => void
   valueTitle?: string
@@ -21,19 +22,42 @@ interface VegaBarChartProps {
   sortDirection?: 'asc' | 'desc'
 }
 
-function selectionFromSignal(value: unknown): CategorySelection | null {
+function categorySelectionFromSignal(value: unknown): AnalysisSelection | null {
   if (!value || typeof value !== 'object') return null
   const candidate = (value as { key?: unknown }).key
   if (!Array.isArray(candidate)) return null
-  const categoryKeys = candidate.filter(
-    (key): key is string => typeof key === 'string' && key.length > 0,
-  )
+  const categoryKeys = candidate
+    .filter((key) => typeof key === 'string' || typeof key === 'number')
+    .map(String)
+    .filter((key) => key.length > 0)
   return categoryKeys.length > 0 ? { categoryKeys } : null
+}
+
+function yearSelectionFromSignal(
+  value: unknown,
+  data: CategoryDatum[],
+): AnalysisSelection | null {
+  if (!value || typeof value !== 'object') return null
+  const ranges = Object.values(value).filter(
+    (candidate): candidate is number[] =>
+      Array.isArray(candidate) && candidate.every(Number.isFinite),
+  )
+  const range = ranges[0]
+  const years = data.map((datum) => Number(datum.key)).filter(Number.isFinite)
+  if (!range || range.length < 2 || years.length === 0) return null
+  const nearestYear = (candidate: number) =>
+    years.reduce((nearest, year) =>
+      Math.abs(year - candidate) < Math.abs(nearest - candidate) ? year : nearest,
+    )
+  const first = nearestYear(range[0])
+  const second = nearestYear(range[1])
+  return { startYear: Math.min(first, second), endYear: Math.max(first, second) }
 }
 
 export function VegaBarChart({
   data,
   selectionEnabled = false,
+  selectionMode = 'category',
   onSelectionChange,
   onSelectionStart,
   onSelectionComplete,
@@ -49,20 +73,39 @@ export function VegaBarChart({
     if (!container) return
     let result: Result | undefined
     let disposed = false
-    let latestSelection: CategorySelection | null = null
+    let selecting = false
+    let latestSelection: AnalysisSelection | null = null
     const selectionListener = (_name: string, value: unknown) => {
-      latestSelection = selectionFromSignal(value)
+      latestSelection = selectionMode === 'year'
+        ? yearSelectionFromSignal(value, data)
+        : categorySelectionFromSignal(value)
       onSelectionChange?.(latestSelection)
     }
     const handlePointerDown = () => {
+      selecting = true
       onSelectionStart?.()
     }
     const handleClick = (event: MouseEvent) => {
+      if (selectionMode === 'year') return
       const anchor = { x: event.clientX, y: event.clientY }
       window.setTimeout(() => {
         if (!disposed) onSelectionComplete?.(latestSelection, anchor)
       }, 0)
     }
+    const handlePointerUp = (event: PointerEvent) => {
+      if (!selecting || selectionMode !== 'year') return
+      selecting = false
+      window.setTimeout(() => {
+        if (!disposed) {
+          onSelectionComplete?.(latestSelection, {
+            x: event.clientX,
+            y: event.clientY,
+          })
+        }
+      }, 0)
+    }
+    const hasSeries = data.some((datum) => typeof datum.series === 'string')
+    const selectionName = selectionMode === 'year' ? 'yearBrush' : 'categoryPick'
     const spec: TopLevelSpec = {
       $schema: 'https://vega.github.io/schema/vega-lite/v6.json',
       width: 'container',
@@ -73,20 +116,51 @@ export function VegaBarChart({
         ? {
             params: [
               {
-                name: 'categoryPick',
-                select: { type: 'point', fields: ['key'], toggle: 'true' },
+                name: selectionName,
+                select: selectionMode === 'year'
+                  ? { type: 'interval', encodings: ['x'] }
+                  : { type: 'point', fields: ['key'], toggle: 'true' },
               },
             ],
           }
         : {}),
-      mark: { type: 'bar', cornerRadiusEnd: 3, cursor: selectionEnabled ? 'pointer' : 'default' },
-      encoding: {
-        color: selectionEnabled
-          ? {
+      mark: {
+        type: 'bar',
+        cornerRadiusEnd: 3,
+        cursor: selectionEnabled ? (selectionMode === 'year' ? 'crosshair' : 'pointer') : 'default',
+      },
+      encoding: selectionMode === 'year' ? {
+        color: hasSeries
+          ? { field: 'series', type: 'nominal', title: null }
+          : selectionEnabled
+            ? { condition: { param: selectionName, value: '#315c48' }, value: '#9eb3a8' }
+            : { value: '#47745f' },
+        x: {
+          field: 'key',
+          type: 'quantitative',
+          title: 'Publication year',
+          scale: { zero: false },
+          axis: { format: 'd', labelAngle: 0, tickMinStep: 1 },
+        },
+        y: {
+          field: 'value',
+          type: 'quantitative',
+          title: valueTitle,
+          scale: { zero: false },
+        },
+        tooltip: [
+          { field: 'key', type: 'quantitative', title: 'Year', format: 'd' },
+          { field: 'value', type: 'quantitative', title: valueTitle, format: valueFormat },
+        ],
+      } : {
+        color: hasSeries
+          ? { field: 'series', type: 'nominal', title: null }
+          : selectionEnabled
+            ? {
               condition: { param: 'categoryPick', value: '#315c48' },
               value: '#9eb3a8',
             }
-          : { value: '#47745f' },
+            : { value: '#47745f' },
         y: {
           field: 'label',
           type: 'nominal',
@@ -94,6 +168,9 @@ export function VegaBarChart({
           sort: sortDirection === 'asc' ? 'x' : '-x',
           axis: { labelLimit: 180 },
         },
+        ...(hasSeries
+          ? { yOffset: { field: 'series', type: 'nominal' } }
+          : {}),
         x: {
           field: 'value',
           type: 'quantitative',
@@ -101,6 +178,9 @@ export function VegaBarChart({
         },
         tooltip: [
           { field: 'label', type: 'nominal', title: 'Name' },
+          ...(hasSeries
+            ? [{ field: 'series', type: 'nominal' as const, title: 'Series' }]
+            : []),
           {
             field: 'value',
             type: 'quantitative',
@@ -125,13 +205,14 @@ export function VegaBarChart({
     setError(false)
     container.addEventListener('pointerdown', handlePointerDown)
     container.addEventListener('click', handleClick)
+    window.addEventListener('pointerup', handlePointerUp)
     void embed(container, spec, { actions: false, renderer: 'svg' })
       .then((embedResult) => {
         if (disposed) embedResult.finalize()
         else {
           result = embedResult
           if (selectionEnabled) {
-            result.view.addSignalListener('categoryPick', selectionListener)
+            result.view.addSignalListener(selectionName, selectionListener)
           }
         }
       })
@@ -144,8 +225,9 @@ export function VegaBarChart({
       disposed = true
       container.removeEventListener('pointerdown', handlePointerDown)
       container.removeEventListener('click', handleClick)
+      window.removeEventListener('pointerup', handlePointerUp)
       if (result && selectionEnabled) {
-        result.view.removeSignalListener('categoryPick', selectionListener)
+        result.view.removeSignalListener(selectionName, selectionListener)
       }
       result?.finalize()
     }
@@ -155,6 +237,7 @@ export function VegaBarChart({
     onSelectionComplete,
     onSelectionStart,
     selectionEnabled,
+    selectionMode,
     sortDirection,
     valueFormat,
     valueTitle,

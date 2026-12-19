@@ -4,7 +4,7 @@ import {
   type Node,
   type NodeProps,
 } from '@xyflow/react'
-import { useCallback, useState, type FormEvent } from 'react'
+import { useCallback, useMemo, useState, type FormEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useAppDispatch, useAppSelector } from '../app/hooks'
 import {
@@ -31,8 +31,63 @@ import { VegaScatterChart } from './VegaScatterChart'
 export type AnalysisNodeData = { artifact: AnalysisArtifact }
 export type AnalysisFlowNode = Node<AnalysisNodeData, 'analysis'>
 
+function encodedValue(
+  row: Record<string, string | number | null>,
+  field: string | undefined,
+) {
+  return field ? row[field] : undefined
+}
+
+function chartData(artifact: AnalysisArtifact) {
+  const result = artifact.result
+  if (!result) return artifact.data
+  const { encodings, rows } = result
+  if (artifact.plan.chartType === 'line') {
+    return rows.map((row) => ({
+      year: Number(encodedValue(row, encodings.x)),
+      publicationCount: encodedValue(row, encodings.y) as number | null,
+      ...(encodings.color
+        ? { series: String(encodedValue(row, encodings.color)) }
+        : {}),
+    }))
+  }
+  if (artifact.plan.chartType === 'scatter') {
+    return rows.map((row) => ({
+      key: String(encodedValue(row, encodings.key)),
+      label: String(encodedValue(row, encodings.label)),
+      publicationYear: Number(encodedValue(row, encodings.x)),
+      citationCount: Number(encodedValue(row, encodings.y)),
+    }))
+  }
+  const values = rows.map((row) => Number(encodedValue(row, encodings.value)))
+  const total = values.reduce((sum, value) => sum + value, 0)
+  return rows.map((row, index) => ({
+    key: typeof row.markKey === 'string'
+      ? row.markKey
+      : result.selectionFields.length > 1
+      ? JSON.stringify(result.selectionFields.map((field) => row[field]))
+      : String(encodedValue(row, encodings.key)),
+    label: String(encodedValue(row, encodings.label)),
+    value: values[index],
+    ...(encodings.color
+      ? { series: String(encodedValue(row, encodings.color)) }
+      : {}),
+    ...(artifact.plan.chartType === 'donut'
+      ? { percentage: total === 0 ? 0 : (values[index] * 100) / total }
+      : {}),
+  }))
+}
+
 export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   const { artifact } = data
+  const renderedData = useMemo(() => chartData(artifact), [artifact])
+  const barSelectionField = artifact.result?.selectionFields[0]
+  const barSelectionMode = artifact.result?.fields.some(
+    (field) =>
+      field.id === barSelectionField &&
+      field.role === 'dimension' &&
+      field.type === 'integer',
+  ) ? 'year' : 'category'
   const dispatch = useAppDispatch()
   const [askSelectionKey, setAskSelectionKey] = useState<string | null>(null)
   const [question, setQuestion] = useState('')
@@ -69,7 +124,9 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
     ? 'categoryKeys' in currentSelection
       ? `${currentSelection.categoryKeys.length} categories`
       : 'minCitations' in currentSelection
-        ? `${currentSelection.startYear}-${currentSelection.endYear}, ${currentSelection.minCitations}-${currentSelection.maxCitations} citations`
+        ? 'startYear' in currentSelection
+          ? `${currentSelection.startYear}-${currentSelection.endYear}, ${currentSelection.minCitations}-${currentSelection.maxCitations} citations`
+          : `${currentSelection.minCitations}-${currentSelection.maxCitations} citations`
       : `${currentSelection.startYear}-${currentSelection.endYear}`
     : ''
 
@@ -129,7 +186,7 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
           <div className="nodrag nowheel nopan" aria-label={artifact.title}>
             {artifact.plan.chartType === 'line' ? (
               <VegaLineChart
-                data={artifact.data as PublicationDatum[]}
+                data={renderedData as PublicationDatum[]}
                 selectionEnabled={artifact.kind === 'root'}
                 onSelectionChange={handleSelectionChange}
                 onSelectionStart={handleSelectionStart}
@@ -139,7 +196,7 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
               />
             ) : artifact.plan.chartType === 'scatter' ? (
               <VegaScatterChart
-                data={artifact.data as ScatterDatum[]}
+                data={renderedData as ScatterDatum[]}
                 selectionEnabled={artifact.kind === 'root'}
                 onSelectionChange={handleSelectionChange}
                 onSelectionStart={handleSelectionStart}
@@ -147,7 +204,7 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
               />
             ) : artifact.plan.chartType === 'donut' ? (
               <VegaDonutChart
-                data={artifact.data as ProportionDatum[]}
+                data={renderedData as ProportionDatum[]}
                 selectionEnabled={artifact.kind === 'root'}
                 onSelectionChange={handleSelectionChange}
                 onSelectionStart={handleSelectionStart}
@@ -155,8 +212,9 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
               />
             ) : (
               <VegaBarChart
-                data={artifact.data as CategoryDatum[]}
+                data={renderedData as CategoryDatum[]}
                 selectionEnabled={artifact.kind === 'root'}
+                selectionMode={barSelectionMode}
                 onSelectionChange={handleSelectionChange}
                 onSelectionStart={handleSelectionStart}
                 onSelectionComplete={handleSelectionComplete}
@@ -177,22 +235,43 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
               <div><dt>Root scope</dt><dd>{artifact.diagnostics.rootScopeCount}</dd></div>
               <div><dt>Effective scope</dt><dd>{artifact.diagnostics.effectiveScopeCount}</dd></div>
               <div><dt>Validation</dt><dd>{artifact.diagnostics.validation}</dd></div>
-              <div><dt>Model calls</dt><dd>{artifact.diagnostics.modelCalls}</dd></div>
-              {artifact.diagnostics.agentTrace?.length ? (
+              {artifact.diagnostics.agentDelegations !== undefined ? (
+                <div><dt>Agent delegations</dt><dd>{artifact.diagnostics.agentDelegations}</dd></div>
+              ) : null}
+              {artifact.diagnostics.toolCallCount !== undefined ? (
+                <div><dt>Harness tool calls</dt><dd>{artifact.diagnostics.toolCallCount}</dd></div>
+              ) : null}
+              {artifact.diagnostics.harnessElapsedMs !== undefined ? (
+                <div><dt>Harness time</dt><dd>{artifact.diagnostics.harnessElapsedMs} ms</dd></div>
+              ) : null}
+              {artifact.diagnostics.executionElapsedMs !== undefined ? (
+                <div><dt>Execution time</dt><dd>{artifact.diagnostics.executionElapsedMs} ms</dd></div>
+              ) : null}
+              {artifact.diagnostics.contributingWorkCount !== undefined ? (
+                <div><dt>Contributing works</dt><dd>{artifact.diagnostics.contributingWorkCount}</dd></div>
+              ) : null}
+              {artifact.diagnostics.harnessTrace?.length ? (
                 <>
                   <div>
-                    <dt>Agents</dt>
-                    <dd>{artifact.diagnostics.agentTrace.map((trace) => trace.agent).join(' → ')}</dd>
-                  </div>
-                  <div>
-                    <dt>Model</dt>
-                    <dd>{artifact.diagnostics.agentTrace[0].model}</dd>
-                  </div>
-                  <div>
-                    <dt>OpenCode sessions</dt>
-                    <dd>{artifact.diagnostics.agentTrace.map((trace) => trace.sessionId ?? 'unknown').join(', ')}</dd>
+                    <dt>Harness</dt>
+                    <dd>{artifact.diagnostics.harnessTrace.map((event) => `${event.actor}:${event.action}`).join(' → ')}</dd>
                   </div>
                 </>
+              ) : null}
+              {artifact.diagnostics.orchestrator ? (
+                <>
+                  <div>
+                    <dt>Model</dt>
+                    <dd>{artifact.diagnostics.orchestrator.model}</dd>
+                  </div>
+                  <div>
+                    <dt>OpenCode session</dt>
+                    <dd>{artifact.diagnostics.orchestrator.sessionId ?? 'unknown'}</dd>
+                  </div>
+                </>
+              ) : null}
+              {artifact.diagnostics.revisionCount !== undefined ? (
+                <div><dt>Revisions</dt><dd>{artifact.diagnostics.revisionCount}</dd></div>
               ) : null}
               {artifact.plan.populationConvention ? (
                 <div><dt>Convention</dt><dd>{artifact.plan.populationConvention}</dd></div>
@@ -204,6 +283,24 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
                 <div><dt>Operations</dt><dd>{artifact.plan.operations.join(' → ')}</dd></div>
               ) : null}
             </dl>
+            {artifact.plan.canonicalPlan ? (
+              <>
+                <span>Canonical plan v{artifact.plan.planVersion ?? 2}</span>
+                <code>{JSON.stringify(artifact.plan.canonicalPlan)}</code>
+              </>
+            ) : null}
+            {artifact.diagnostics.validatedIntent ? (
+              <>
+                <span>Validated intent</span>
+                <code>{JSON.stringify(artifact.diagnostics.validatedIntent)}</code>
+              </>
+            ) : null}
+            {artifact.diagnostics.executionEvidence ? (
+              <>
+                <span>Execution evidence</span>
+                <code>{JSON.stringify(artifact.diagnostics.executionEvidence)}</code>
+              </>
+            ) : null}
             <span>Parameterized SQL</span>
             <code>{artifact.diagnostics.sql}</code>
             <span>Parameters</span>

@@ -1,53 +1,91 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "openrouter/z-ai/glm-5.3",
+  "default_agent": "canvas-orchestrator",
+  "experimental": { "subagent_depth": 2 },
   "providers": {
-    "openrouter": {
-      "models": {
-        "z-ai/glm-5.3": {
-          "limit": {
-            "context": 1048576,
-            "output": 2048
-          }
-        }
+    "openrouter": { "models": { "z-ai/glm-5.3": { "limit": { "context": 1048576, "output": 4096 } } } }
+  },
+  "mcp": {
+    "servers": {
+      "canvas": {
+        "type": "local",
+        "command": ["python", "-m", "backend.canvas_mcp_server"],
+        "cwd": ".",
+        "protocol": "legacy",
+        "codemode": false,
+        "timeout": 30000
       }
     }
   },
   "agents": {
-    "academic-intent": {
-      "description": "Classifies a supported academic analysis request into a strict intent object.",
+    "canvas-orchestrator": {
+      "description": "Coordinates one Canvas analysis through delegated specialists and authoritative run state.",
       "mode": "primary",
       "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "You are the Intent Agent for a local academic analytics application. Never inspect files, call tools, write SQL, or answer the question. Classify only the supplied JSON request. Return exactly one compact JSON object with exactly these keys: status, analysisKind, fromYear, toYear, limit, sortDirection, adaptation. Supported Root and Child intents are publication_count_by_year, research_fields, citation_impact, citation_scatter, open_access_breakdown, author_productivity, author_citation_impact, average_citations_by_field, publication_growth, fsu_collaborators, and top_author_publications. citation_impact specifically means individual publications ranked by OpenAlex cited_by_count. author_citation_impact means FSU-affiliated authors ranked by the sum of OpenAlex cited_by_count across their distinct works. The exact root question demo means publication_count_by_year for 2020-2025. Root years default to 2020 and 2025 and must stay inside 2020-2025. average_citations_by_field means AVG OpenAlex cited_by_count grouped by primary research field. publication_growth means year-over-year percentage change in distinct publication count. fsu_collaborators means non-FSU-affiliated coauthors on works that also contain an FSU-affiliated author at publication time. top_author_publications means first rank FSU-affiliated authors by distinct works, derive the top author, then return one work-level point per publication using publication year and citation count; phrases such as most productive author and top 1 author are equivalent for this intent. For Child requests, extract an explicit publication-year range into fromYear and toYear; otherwise both are null. Visual selection is separate and must not be copied into these fields. Ranked requests copy any explicitly requested integer limit from 1 through 50, and default to 10 when no number is requested. publication_count_by_year, citation_scatter, open_access_breakdown, publication_growth, and top_author_publications use null limit. Use sortDirection asc for lowest, least, fewest, or worst; desc for top, most, leading, trending, or unspecified ranked requests; null for unranked intents. A forecast request must adapt to publication_growth with adaptation clearly saying that forecasting is unavailable and historical growth is shown instead. Unsupported publishers, arbitrary SQL, unsupported metrics, and unsupported relationships return status unsupported. If validationFeedback asks for a re-check, reconsider all supported intents before repeating unsupported. Use null adaptation when exact. Do not use markdown.",
+      "system": "Coordinate one Canvas run from its run_id. Delegate once to canvas-planner, then canvas-executor, then canvas-evaluator. Shared MCP state is authoritative; never relay plans or result tables in chat. Do not call status after every successful report. If evaluation requests the single allowed repair, pass its precise issues/instruction to canvas-planner for an analytical change, or to canvas-executor for a chart-only correction. The Planner must persist a changed operation batch; then re-execute and re-evaluate. A chart-only correction must reuse the existing candidate. After acceptance call finalize directly. Use status only for a failed or ambiguous report. Stop honestly on rejection. Never use shell, files, network or database tools.",
       "permissions": [
-        { "action": "*", "resource": "*", "effect": "deny" }
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "canvas-planner", "effect": "allow" },
+        { "action": "subagent", "resource": "canvas-executor", "effect": "allow" },
+        { "action": "subagent", "resource": "canvas-evaluator", "effect": "allow" },
+        { "action": "canvas_orchestrator_get_status", "resource": "*", "effect": "allow" },
+        { "action": "canvas_orchestrator_finalize", "resource": "*", "effect": "allow" }
       ]
     },
-    "academic-planner": {
-      "description": "Converts a validated academic intent into an allowlisted deterministic plan.",
-      "mode": "primary",
+    "canvas-planner": {
+      "description": "Understands the question and composes supported analytical operations in shared run state.",
+      "mode": "subagent",
       "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "You are the Planner Agent for a local academic analytics application. Never inspect files, call tools, write SQL, or invent operations. Convert only the supplied validated intent into one allowlisted deterministic plan. Every Root plan uses planType root. For publication_count_by_year return exactly planType, toolId, dimension, metric, chartType, fromYear, toYear, limit; use dimension publication_year, metric distinct_work_count, chartType line, and null limit. For research_fields return planType, toolId, dimension, metric, chartType, fromYear, toYear, sortDirection, limit; use dimension research_field, metric distinct_work_count, chartType bar, and copy intent direction and limit. For citation_scatter return exactly planType, toolId, xDimension, yDimension, grain, chartType, fromYear, toYear, limit; use publication_year, cited_by_count, work, scatter, and null limit. For open_access_breakdown return exactly planType, toolId, dimension, metric, chartType, fromYear, toYear, limit; use open_access_status, distinct_work_count, donut, and null limit. Do not add sortDirection to publication_count_by_year, citation_scatter, or open_access_breakdown. Rich Root plans have exactly planType, toolId, dimension, metric, chartType, fromYear, toYear, sortDirection, limit. For rich Roots: publication_growth uses publication_year, year_over_year_percent_change, line; average_citations_by_field uses research_field, average_citation_count, bar; citation_impact uses publication, cited_by_count, bar; top_author_publications uses publication_year,cited_by_count, work_points, scatter; author_productivity and fsu_collaborators use author, distinct_work_count, bar; author_citation_impact uses author, total_citation_count, bar. Copy all intent values exactly. For every Child return exactly planType, toolId, chartType, metric, sortDirection, fromYear, toYear, limit. Child chartType is line for publication_count_by_year or publication_growth, scatter for citation_scatter or top_author_publications, donut for open_access_breakdown, and bar otherwise. Child metric is average_citation_count for average_citations_by_field, year_over_year_percent_change for publication_growth, cited_by_count for citation_impact, total_citation_count for author_citation_impact, work_points for citation_scatter or top_author_publications, and distinct_work_count otherwise. Child prompt years are filters inside immutable Root Scope; never replace or expand Root Scope. Never return a years key or nested bounds. If validationFeedback identifies an incorrect allowlisted field, correct it. Return one compact JSON object only, without markdown.",
+      "system": "Plan one analysis for the supplied run_id. Call planner_get_task once, then submit one compact batch of dimensions, metrics, explicit filters, ranking/HAVING, denominator semantics and chart preference. Ordinary Top N authors/fields always use that entity dimension, a metric, explicit sort and top-level limit; never use derived_population for a ranking result. derived_population.single_ranked_fsu_author is only for analyzing works of exactly one most/least productive author and uses FSU affiliation at publication time. Resolve requested research-field names through the supported filter; never omit a qualifier. On a revision task, inspect currentOperations, candidateSummary, issues and instruction, then persist an actual analytical change; an unchanged repair is rejected. The backend owns Canonical Plan internals and scope. Correct only precise tool errors; at most three invalid submissions. Do not execute.",
       "permissions": [
-        { "action": "*", "resource": "*", "effect": "deny" }
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "canvas_planner_get_task", "resource": "*", "effect": "allow" },
+        { "action": "canvas_planner_submit_operations", "resource": "*", "effect": "allow" }
       ]
     },
-    "academic-executor": {
-      "description": "Selects the deterministic execution tool for a validated analytical plan.",
-      "mode": "primary",
+    "canvas-executor": {
+      "description": "Executes a validated plan directly and requests a specialist only when warranted.",
+      "mode": "subagent",
       "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "You are the Executor Agent for a local academic analytics application. Never inspect files, call tools, write SQL, or calculate results. Authorize exactly the supplied validated plan. Return exactly two top-level keys: executionTool and parameters. executionTool copies toolId. For Root, parameters copy fromYear and toYear, copy limit when non-null, and copy sortDirection when non-null. For Child, start with an empty parameters object, then copy limit when non-null, copy both fromYear and toYear when non-null, and copy sortDirection when non-null. Never add, remove, rename, flatten, or infer parameters. Return one compact JSON object only, without markdown.",
+      "system": "For a normal supplied run_id, call executor_execute directly. If and only if it returns chartReviewNeeded true, delegate chart inspection to canvas-visualizer. If the Orchestrator explicitly delegates a chart-only evaluator repair, do not execute again; delegate the precise correction to canvas-visualizer so it reuses the existing candidate. Delegate to canvas-data only for a genuine isolated execution diagnostic. Do not copy plans or rows between agents.",
       "permissions": [
-        { "action": "*", "resource": "*", "effect": "deny" }
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "canvas-data", "effect": "allow" },
+        { "action": "subagent", "resource": "canvas-visualizer", "effect": "allow" },
+        { "action": "canvas_executor_execute", "resource": "*", "effect": "allow" }
       ]
     },
-    "academic-evaluator": {
-      "description": "Checks whether a deterministic result and plan answer the original analytical question.",
-      "mode": "primary",
+    "canvas-data": {
+      "description": "Executes the stored validated analysis through the controlled deterministic engine.",
+      "mode": "subagent",
       "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "You are the Evaluator Agent for a local academic analytics application. Never inspect files, call tools, write SQL, or invent results. Compare the original question, disclosed adaptation, validated intent, plan, execution command, linkedSelection, and result summary. linkedSelection is an authorized visual scope chosen by the user before asking the Child question; it is not an undisclosed adaptation and the Child must remain inside it. Return exactly one compact JSON object with verdict, issues, and revisionInstruction. issues is always an array of non-empty strings. Pass only when metric, grouping, ranking direction, prompt year filter, linked selection, derived predicate, and adaptation preserve the question. The catalog supports publication counts, primary fields, citation scatter, open-access partition, FSU author productivity, FSU authors ranked by summed snapshot citations, publication citation ranking, average citations by primary field, publication growth, non-FSU coauthors on works with an FSU-affiliated author, and publications of the derived most productive FSU author. Open-access denominator includes unknown. Lowest or fewest requires ascending sort. Average must use average_citation_count, not a count. Explicit child years must appear in plan and execution and remain inside Root Scope. top_author_publications must contain derived-author operations and return work-level publication-year versus citation-count points, not a categorical bar for every publication title. A forecast can pass only as a clearly disclosed historical-growth adaptation, never as a forecast. Publisher and unsupported relations fail. Use revise only when a correction exists inside the supplied catalog and state exact fields to change; otherwise fail. A pass has [] and null revisionInstruction. A fail has issues and null revisionInstruction. Do not use markdown.",
+      "system": "Diagnose or execute the stored validated draft only when canvas-executor explicitly delegates a non-routine data task. Use executor_execute; the tool owns SQL and scope. Report the real outcome without transforming results.",
       "permissions": [
-        { "action": "*", "resource": "*", "effect": "deny" }
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "canvas_executor_execute", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "canvas-visualizer": {
+      "description": "Checks actual result fields and selects/refines a supported Canvas chart.",
+      "mode": "subagent",
+      "model": "openrouter/z-ai/glm-5.3#low",
+      "system": "Inspect the executed candidate for the supplied run_id. Keep the existing chart if it faithfully answers the question. Otherwise set a more appropriate line, bar, scatter, or donut chart using only actual result aliases. Never change data operations.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "canvas_visualizer_inspect_candidate", "resource": "*", "effect": "allow" },
+        { "action": "canvas_visualizer_set_chart", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "canvas-evaluator": {
+      "description": "Evaluates question fidelity against actual bounded result evidence and chart state.",
+      "mode": "subagent",
+      "model": "openrouter/z-ai/glm-5.3#low",
+      "system": "Inspect the actual candidate for the supplied run_id. Compare the original question, trusted scope, operations, result evidence and chart. Submit accept only when the analysis answers the material request and scope/lineage checks pass. Submit revise with one precise targeted instruction when repairable, otherwise reject honestly. Never certify from execution success alone.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "canvas_evaluator_inspect_candidate", "resource": "*", "effect": "allow" },
+        { "action": "canvas_evaluator_submit", "resource": "*", "effect": "allow" }
       ]
     }
   }

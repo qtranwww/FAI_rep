@@ -1,16 +1,28 @@
 from flask import Flask, jsonify, request
 
-from .analysis_service import (
-    create_child_analysis,
-    create_child_analysis_from_prompt,
-    create_root_analysis,
-    filter_child_analyses,
-)
 from .db import connect, read_database_config
+from .canonical_service import preview_canonical_analysis
+from .semantic_catalog import capability_description
+from .artifact_engine import filter_children
+from .harness_service import create_harness_child, create_harness_root
 
 
 def create_app() -> Flask:
     app = Flask(__name__)
+
+    def validation_error(error: ValueError):
+        payload = {"message": str(error)}
+        details = getattr(error, "details", None)
+        if details:
+            payload["diagnostics"] = details
+        return jsonify(payload), 422
+
+    def service_error(error: Exception):
+        payload = {"message": str(error)}
+        details = getattr(error, "details", None)
+        if details:
+            payload["diagnostics"] = details
+        return jsonify(payload), 503
 
     @app.get("/api/health")
     def health():
@@ -41,32 +53,12 @@ def create_app() -> Flask:
             return jsonify({"message": "A non-empty prompt is required"}), 400
 
         try:
-            result = create_root_analysis(prompt)
+            result = create_harness_root(prompt.strip())
             return jsonify(result)
         except ValueError as error:
-            return jsonify({"message": str(error)}), 422
+            return validation_error(error)
         except Exception as error:
-            return jsonify({"message": str(error)}), 503
-
-    @app.post("/api/analyses/tools")
-    def tool_analysis():
-        body = request.get_json(silent=True) or {}
-        root_artifact_id = body.get("rootArtifactId")
-        tool_id = body.get("toolId")
-        selection = body.get("selection")
-        if not isinstance(root_artifact_id, str) or not root_artifact_id:
-            return jsonify({"message": "rootArtifactId is required"}), 400
-        if not isinstance(tool_id, str) or not tool_id:
-            return jsonify({"message": "toolId is required"}), 400
-
-        try:
-            return jsonify(
-                create_child_analysis(root_artifact_id, tool_id, selection)
-            )
-        except ValueError as error:
-            return jsonify({"message": str(error)}), 422
-        except Exception as error:
-            return jsonify({"message": str(error)}), 503
+            return service_error(error)
 
     @app.post("/api/analyses/child")
     def child_analysis():
@@ -81,16 +73,16 @@ def create_app() -> Flask:
 
         try:
             return jsonify(
-                create_child_analysis_from_prompt(
+                create_harness_child(
                     root_artifact_id,
                     prompt.strip(),
                     selection,
                 )
             )
         except ValueError as error:
-            return jsonify({"message": str(error)}), 422
+            return validation_error(error)
         except Exception as error:
-            return jsonify({"message": str(error)}), 503
+            return service_error(error)
 
     @app.post("/api/analyses/filter")
     def filter_analyses():
@@ -101,11 +93,31 @@ def create_app() -> Flask:
             return jsonify({"message": "rootArtifactId is required"}), 400
 
         try:
-            return jsonify(filter_child_analyses(root_artifact_id, selection))
+            return jsonify(filter_children(root_artifact_id, selection))
         except ValueError as error:
-            return jsonify({"message": str(error)}), 422
+            return validation_error(error)
         except Exception as error:
-            return jsonify({"message": str(error)}), 503
+            return service_error(error)
+
+    @app.post("/api/analyses/canonical/preview")
+    def canonical_preview():
+        body = request.get_json(silent=True) or {}
+        root_artifact_id = body.get("rootArtifactId")
+        plan = body.get("plan")
+        if not isinstance(root_artifact_id, str) or not root_artifact_id:
+            return jsonify({"message": "rootArtifactId is required"}), 400
+        if not isinstance(plan, dict):
+            return jsonify({"message": "plan is required"}), 400
+        try:
+            return jsonify(preview_canonical_analysis(root_artifact_id, plan))
+        except ValueError as error:
+            return validation_error(error)
+        except Exception as error:
+            return service_error(error)
+
+    @app.get("/api/analyses/capabilities")
+    def analysis_capabilities():
+        return jsonify(capability_description())
 
     return app
 

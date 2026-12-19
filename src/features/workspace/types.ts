@@ -1,12 +1,28 @@
 export interface PublicationDatum {
   year: number
   publicationCount: number | null
+  series?: string
 }
 
 export interface CategoryDatum {
   key: string
   label: string
   value: number
+  series?: string
+}
+
+export interface ResultField {
+  id: string
+  type: 'text' | 'integer' | 'number'
+  role: 'dimension' | 'label' | 'measure'
+}
+
+export interface AnalysisResult {
+  schemaVersion: 1
+  fields: ResultField[]
+  rows: Array<Record<string, string | number | null>>
+  encodings: Record<string, string>
+  selectionFields: string[]
 }
 
 export interface ScatterDatum {
@@ -34,13 +50,17 @@ export interface CategorySelection {
   categoryKeys: string[]
 }
 
-export interface ScatterSelection extends YearSelection {
+export interface CitationSelection {
   minCitations: number
   maxCitations: number
 }
 
-export type AnalysisSelection =
+export type ScatterSelection =
   | YearSelection
+  | CitationSelection
+  | (YearSelection & CitationSelection)
+
+export type AnalysisSelection =
   | CategorySelection
   | ScatterSelection
 
@@ -50,8 +70,10 @@ export interface PointerPosition {
 }
 
 export interface AnalysisPlan {
+  planVersion?: number
+  canonicalPlan?: Record<string, unknown>
   source: string
-  toolId?: AnalysisToolId
+  toolId?: string | null
   dimension: string
   metric: string
   chartType: 'line' | 'bar' | 'scatter' | 'donut'
@@ -77,9 +99,15 @@ export interface AnalysisDiagnostics {
   validation: 'passed'
   rootScopeCount: number
   effectiveScopeCount: number
+  contributingWorkCount?: number
   sql: string
   parameters: Array<string | number | null>
-  modelCalls: number
+  agentInvocations?: number
+  agentDelegations?: number
+  toolCallCount?: number
+  harnessElapsedMs?: number
+  executionElapsedMs?: number
+  artifactPersistenceMs?: number
   agentTrace?: Array<{
     agent: string
     model: string
@@ -87,24 +115,28 @@ export interface AnalysisDiagnostics {
     elapsedMs: number
     eventCount: number
   }>
+  orchestrator?: {
+    agent: string
+    model: string
+    sessionId: string | null
+    elapsedMs: number
+    eventCount: number
+    toolCalls: string[]
+  }
+  harnessTrace?: Array<{
+    actor: string
+    action: string
+    ok: boolean
+    createdAt: string
+  }>
+  validatedIntent?: Record<string, unknown>
+  revisionCount?: number
+  executionEvidence?: Record<string, unknown>
 }
 
 export interface EffectiveParameters {
   linkedSelection: AnalysisSelection | null
 }
-
-export type AnalysisToolId =
-  | 'publication_count_by_year'
-  | 'author_productivity'
-  | 'author_citation_impact'
-  | 'research_fields'
-  | 'citation_impact'
-  | 'citation_scatter'
-  | 'open_access_breakdown'
-  | 'average_citations_by_field'
-  | 'publication_growth'
-  | 'fsu_collaborators'
-  | 'top_author_publications'
 
 export interface AnalysisArtifact {
   id: string
@@ -120,6 +152,7 @@ export interface AnalysisArtifact {
   position: Position
   linkedSelection: AnalysisSelection | null
   data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[] | ProportionDatum[]
+  result?: AnalysisResult
   provenance?: {
     provider: string
     institutionId: string
@@ -138,6 +171,7 @@ export interface RootAnalysisResponse {
   description: string
   sourceLabel: string
   data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[] | ProportionDatum[]
+  result?: AnalysisResult
   plan: AnalysisPlan
   diagnostics: AnalysisDiagnostics
   provenance: NonNullable<AnalysisArtifact['provenance']>
@@ -152,6 +186,7 @@ export interface ChildAnalysisResponse {
   description: string
   sourceLabel: string
   data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[] | ProportionDatum[]
+  result?: AnalysisResult
   plan: AnalysisPlan
   linkedSelection: AnalysisSelection | null
   diagnostics: AnalysisDiagnostics
@@ -165,6 +200,7 @@ export interface FilteredChildResponse {
   description: string
   sourceLabel: string
   data: PublicationDatum[] | CategoryDatum[] | ScatterDatum[] | ProportionDatum[]
+  result?: AnalysisResult
   plan: AnalysisPlan
   linkedSelection: AnalysisSelection
   diagnostics: AnalysisDiagnostics
@@ -177,8 +213,9 @@ export interface FilterAnalysisResponse {
     childCount: number
     analysisQueryCount: number
     elapsedMs: number
-    modelCalls: number
+    agentInvocations: number
   }
+  message?: string
 }
 
 export interface HistoryEntry {
