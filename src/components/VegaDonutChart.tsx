@@ -55,6 +55,8 @@ export function VegaDonutChart({
         if (!disposed) onSelectionComplete?.(latestSelection, anchor)
       }, 0)
     }
+    const accessLabels = new Set(['Open access', 'Closed access', 'Unknown'])
+    const usesAccessPalette = data.every((datum) => accessLabels.has(datum.label))
     const spec: TopLevelSpec = {
       $schema: 'https://vega.github.io/schema/vega-lite/v6.json',
       width: 'container',
@@ -92,10 +94,14 @@ export function VegaDonutChart({
               field: 'label',
               type: 'nominal',
               title: null,
-              scale: {
-                domain: ['Open access', 'Closed access', 'Unknown'],
-                range: ['#3f765e', '#93aa9e', '#c9ceca'],
-              },
+              ...(usesAccessPalette
+                ? {
+                    scale: {
+                      domain: ['Open access', 'Closed access', 'Unknown'],
+                      range: ['#3f765e', '#93aa9e', '#c9ceca'],
+                    },
+                  }
+                : {}),
               legend: { orient: 'bottom' },
             },
             opacity: selectionEnabled
@@ -105,11 +111,15 @@ export function VegaDonutChart({
                 }
               : { value: 1 },
             tooltip: [
-              { field: 'label', type: 'nominal', title: 'Access status' },
+              {
+                field: 'label',
+                type: 'nominal',
+                title: usesAccessPalette ? 'Access status' : 'Category',
+              },
               {
                 field: 'value',
                 type: 'quantitative',
-                title: 'Publications',
+                title: usesAccessPalette ? 'Publications' : 'Value',
                 format: ',d',
               },
               {

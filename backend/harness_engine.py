@@ -2,7 +2,6 @@ import json
 from datetime import datetime
 from time import perf_counter
 from typing import Any, Dict, Optional
-from uuid import uuid4
 
 from .analytics_compiler import compile_plan, result_contract
 from .canonical_plan import canonical_plan_from_dict
@@ -17,12 +16,22 @@ from .artifact_engine import (
 )
 from .db import connect, read_database_config
 from .harness_store import (
+    CoordinationError,
+    claim_execution,
+    claim_finalization,
+    commit_chart,
+    commit_evaluation,
+    commit_plan,
+    complete_execution,
+    complete_finalization,
     create_run,
+    fail_execution,
+    fail_finalization,
     get_events,
     get_run,
     get_run_summary,
+    issue_evidence_ref,
     record_event,
-    update_run,
 )
 from .semantic_catalog import capability_description
 from .field_resolver import resolve_operation_values
@@ -193,7 +202,11 @@ def submit_operations(
     started_at = perf_counter()
     run = get_run(run_id)
     if run["status"] not in {"created", "planned", "evaluation_revise", "execution_failed"}:
-        raise ValueError(f"Operations cannot be changed while run status is {run['status']}")
+        raise CoordinationError(
+            "Planner stage is not ready",
+            actual=run["status"],
+            expected=["created", "planned", "evaluation_revise", "execution_failed"],
+        )
     invalid_attempts = sum(
         1 for event in get_events(run_id)
         if event["action"] == "submit_operations" and not event["ok"]
@@ -239,9 +252,17 @@ def submit_operations(
             },
         )
         raise
-    stored = update_run(
-        run_id, status="planned", draft=plan.to_dict(), clear_downstream=True
-    )
+    try:
+        stored = commit_plan(
+            run_id, plan.to_dict(), expected_version=run["version"],
+            expected_status=run["status"],
+        )
+    except CoordinationError as error:
+        record_event(
+            run_id, actor, "submit_operations_not_ready", False,
+            {"message": str(error), **error.detail()},
+        )
+        raise
     summary = {
         "ok": True,
         "status": "planned",
@@ -268,7 +289,11 @@ def submit_operations(
 def save_draft(run_id: str, plan_payload: Dict[str, Any], actor: str) -> Dict[str, Any]:
     run = get_run(run_id)
     if run["status"] not in {"created", "planned", "evaluation_revise", "execution_failed"}:
-        raise ValueError(f"A draft cannot be changed while run status is {run['status']}")
+        raise CoordinationError(
+            "Planner stage is not ready",
+            actual=run["status"],
+            expected=["created", "planned", "evaluation_revise", "execution_failed"],
+        )
     payload = dict(plan_payload)
     payload["scope"] = run["context"]["scope"]
     payload["linkedSelection"] = run["context"].get("linkedSelection")
@@ -283,8 +308,9 @@ def save_draft(run_id: str, plan_payload: Dict[str, Any], actor: str) -> Dict[st
     except ValueError as error:
         record_event(run_id, actor, "save_draft", False, {"message": str(error)})
         raise
-    update_run(
-        run_id, status="planned", draft=plan.to_dict(), clear_downstream=True
+    commit_plan(
+        run_id, plan.to_dict(), expected_version=run["version"],
+        expected_status=run["status"],
     )
     record_event(run_id, actor, "save_draft", True, {"planVersion": 2})
     return {"ok": True, "status": "planned", "plan": plan.to_dict()}
@@ -319,11 +345,16 @@ def validate_draft(run_id: str, actor: str) -> Dict[str, Any]:
 
 
 def execute_draft(run_id: str, actor: str) -> Dict[str, Any]:
-    run = get_run(run_id)
-    if run["status"] != "planned":
-        raise ValueError("Only a planned run can be executed")
-    if not run["draft"]:
-        raise ValueError("No draft analysis exists")
+    started_at = perf_counter()
+    try:
+        run = claim_execution(run_id)
+    except CoordinationError as error:
+        record_event(
+            run_id, actor, "execute_draft", False,
+            {"message": str(error), **error.detail()},
+        )
+        raise
+    token = run["claimToken"]
     plan = canonical_plan_from_dict(
         run["draft"], trusted_scope_id=run["context"]["scope"].get("artifact_id")
     )
@@ -333,8 +364,14 @@ def execute_draft(run_id: str, actor: str) -> Dict[str, Any]:
     try:
         evidence = execute_candidate(plan, root_count)
     except Exception as error:
-        update_run(run_id, status="execution_failed", error={"message": str(error)})
-        record_event(run_id, actor, "execute_draft", False, {"message": str(error)})
+        fail_execution(run_id, token, str(error))
+        record_event(
+            run_id, actor, "execute_draft", False,
+            {
+                "message": str(error),
+                "durationMs": round((perf_counter() - started_at) * 1000, 2),
+            },
+        )
         raise
     candidate = {
         "rows": evidence["_rows"],
@@ -350,18 +387,21 @@ def execute_draft(run_id: str, actor: str) -> Dict[str, Any]:
         "sql": evidence["sql"],
         "parameters": evidence["parameters"],
         "elapsedMs": evidence["elapsedMs"],
-        "planRef": {"runId": run_id, "version": run["version"]},
+        "planRef": {
+            "runId": run_id, "planGeneration": run["plan_generation"]
+        },
     }
-    update_run(
-        run_id,
-        status="executed",
-        candidate=candidate,
-        chart={
+    chart_review_needed = len(plan.dimensions) > 2 or len(plan.measures) > 1
+    candidate["chartReviewNeeded"] = chart_review_needed
+    chart = {
             "chartType": plan.visualization.chart_type,
             "encodings": plan.visualization.encodings,
             "selectionFields": list(plan.visualization.selection_fields),
-        },
+        }
+    stored = complete_execution(
+        run_id, token, run["plan_generation"], candidate, chart
     )
+    candidate = stored["candidate"]
     summary = {
         key: candidate[key]
         for key in (
@@ -372,9 +412,8 @@ def execute_draft(run_id: str, actor: str) -> Dict[str, Any]:
     }
     summary["sampleRows"] = candidate["rows"][:12]
     summary["planRef"] = candidate["planRef"]
-    summary["chartReviewNeeded"] = (
-        len(plan.dimensions) > 2 or len(plan.measures) > 1
-    )
+    summary["chartReviewNeeded"] = chart_review_needed
+    summary["candidateId"] = stored["candidate_id"]
     record_event(run_id, actor, "execute_draft", True, summary)
     return {"ok": True, **summary}
 
@@ -382,20 +421,33 @@ def execute_draft(run_id: str, actor: str) -> Dict[str, Any]:
 def inspect_candidate(run_id: str, actor: str) -> Dict[str, Any]:
     run = get_run(run_id)
     if run["status"] not in {"executed", "visualized", "evaluation_revise"}:
-        raise ValueError("Only an executed candidate can be inspected")
+        error = CoordinationError(
+            "Only an executed candidate can be inspected",
+            actual=run["status"], expected=["executed", "visualized"],
+        )
+        record_event(
+            run_id, actor, "inspect_candidate", False,
+            {"message": str(error), **error.detail()},
+        )
+        raise error
     candidate = run["candidate"]
     if not candidate:
         raise ValueError("No executed candidate exists")
+    evidence_ref = issue_evidence_ref(run_id, actor)
     result = {
         "question": run["question"], "draft": run["draft"],
         "chart": run["chart"],
+        **evidence_ref,
         "evidence": {
             key: value for key, value in candidate.items()
             if key not in {"rows", "lineage", "sql", "parameters"}
         },
         "sampleRows": candidate["rows"][:20],
     }
-    record_event(run_id, actor, "inspect_candidate", True, {"rowCount": candidate["rowCount"]})
+    record_event(
+        run_id, actor, "inspect_candidate", True,
+        {"rowCount": candidate["rowCount"], **evidence_ref},
+    )
     return result
 
 
@@ -405,10 +457,14 @@ def set_chart(
     encodings: Dict[str, str],
     selection_fields: list[str],
     actor: str,
+    evidence_ref: str,
 ) -> Dict[str, Any]:
     run = get_run(run_id)
     if run["status"] not in {"executed", "visualized", "evaluation_revise"}:
-        raise ValueError("A chart can only be configured for an executed candidate")
+        raise CoordinationError(
+            "Chart configuration is not ready",
+            actual=run["status"], expected=["executed", "visualized", "evaluation_revise"],
+        )
     if not run["candidate"]:
         raise ValueError("Execute the analysis before configuring its chart")
     payload = dict(run["draft"])
@@ -425,12 +481,12 @@ def set_chart(
         "chartType": chart_type, "encodings": encodings,
         "selectionFields": selection_fields,
     }
-    update_run(
-        run_id, status="visualized", draft=plan.to_dict(), chart=chart,
-        clear_evaluation=run["status"] == "evaluation_revise",
+    revision = commit_chart(run_id, evidence_ref, plan.to_dict(), chart)
+    record_event(
+        run_id, actor, "set_chart", True,
+        {**chart, **revision, "evidenceRef": evidence_ref},
     )
-    record_event(run_id, actor, "set_chart", True, chart)
-    return {"ok": True, "chart": chart}
+    return {"ok": True, "chart": chart, **revision}
 
 
 def submit_evaluation(
@@ -439,17 +495,29 @@ def submit_evaluation(
     issues: list[str],
     revision_instruction: Optional[str],
     actor: str,
+    evidence_ref: str,
+    revision_kind: Optional[str] = None,
 ) -> Dict[str, Any]:
     started_at = perf_counter()
     if decision not in {"accept", "revise", "reject"}:
         raise ValueError("Decision must be accept, revise, or reject")
     if any(not isinstance(issue, str) or not issue.strip() for issue in issues):
         raise ValueError("Evaluation issues must be text")
+    if not isinstance(evidence_ref, str) or not evidence_ref:
+        raise ValueError("Evaluation requires a candidate evidence reference")
+    if revision_kind not in {None, "analysis", "chart"}:
+        raise ValueError("Revision kind must be analysis or chart")
     run = get_run(run_id)
     if not run["candidate"]:
-        raise ValueError("No candidate exists to evaluate")
+        raise CoordinationError(
+            "No candidate exists to evaluate",
+            actual=run["status"], expected=["executed", "visualized"],
+        )
     if run["status"] not in {"executed", "visualized"}:
-        raise ValueError("Only an executed candidate can be evaluated")
+        raise CoordinationError(
+            "Only an executed candidate can be evaluated",
+            actual=run["status"], expected=["executed", "visualized"],
+        )
     reconciliation = run["candidate"].get("metricReconciliation") or {}
     if decision == "accept" and reconciliation.get("status") == "mismatch":
         raise ValueError(
@@ -469,11 +537,21 @@ def submit_evaluation(
         raise ValueError("An accepted candidate cannot have issues")
     if decision == "revise" and not revision_instruction:
         raise ValueError("Revision requires a targeted instruction")
+    if decision == "revise" and revision_kind is None:
+        raise ValueError("Revision requires an analysis or chart kind")
     evaluation = {
         "decision": decision, "issues": issues,
         "revisionInstruction": revision_instruction,
+        "revisionKind": revision_kind if decision == "revise" else None,
     }
-    update_run(run_id, status=f"evaluation_{decision}", evaluation=evaluation)
+    try:
+        evaluation = commit_evaluation(run_id, evidence_ref, evaluation)
+    except CoordinationError as error:
+        record_event(
+            run_id, actor, "submit_evaluation", False,
+            {"message": str(error), "evidenceRef": evidence_ref, **error.detail()},
+        )
+        raise
     record_event(
         run_id, actor, "submit_evaluation", True,
         {**evaluation, "durationMs": round((perf_counter() - started_at) * 1000, 2)},
@@ -483,14 +561,14 @@ def submit_evaluation(
 
 def finalize_run(run_id: str, actor: str) -> Dict[str, Any]:
     started_at = perf_counter()
-    run = get_run(run_id)
-    if not run["evaluation"] or run["evaluation"].get("decision") != "accept":
-        raise ValueError("Only an accepted candidate can be finalized")
-    if run["artifact"]:
+    claim = claim_finalization(run_id)
+    if claim["reused"]:
         return {
             "ok": True, "status": "finalized",
-            "artifactId": run["artifact"]["artifactId"], "reused": True,
+            "artifactId": claim["artifact"]["artifactId"], "reused": True,
         }
+    token = claim["token"]
+    run = get_run(run_id)
     plan = canonical_plan_from_dict(
         run["draft"], trusted_scope_id=run["context"]["scope"].get("artifact_id")
     )
@@ -506,56 +584,67 @@ def finalize_run(run_id: str, actor: str) -> Dict[str, Any]:
         and event["ok"]
         and event["detail"].get("revisionChanges")
     ]
-    artifact_id = str(uuid4())
+    artifact_id = token
     parent_id = run["context"]["scope"].get("artifact_id")
     kind = run["kind"]
     intent = {"source": "tool-driven-agent-harness", "question": run["question"]}
     stored = stored_plan(plan, run["question"], intent, rows)
     provenance = None
     persistence_started_at = perf_counter()
-    with connect(read_database_config()) as connection:
-        cursor = connection.cursor(dictionary=True)
-        if kind == "root":
-            node_id = "BM1"
-        else:
+    try:
+        with connect(read_database_config()) as connection:
+            cursor = connection.cursor(dictionary=True)
+            if kind == "root":
+                node_id = "BM1"
+            else:
+                cursor.execute(
+                    "SELECT COUNT(*) AS count FROM analysis_artifacts WHERE parent_id = %s",
+                    [parent_id],
+                )
+                node_id = f"BM{int(cursor.fetchone()['count']) + 2}"
             cursor.execute(
-                "SELECT COUNT(*) AS count FROM analysis_artifacts WHERE parent_id = %s",
-                [parent_id],
+                "INSERT INTO analysis_artifacts "
+                "(id, node_id, kind, parent_id, tool_id, plan_json, created_at) "
+                "VALUES (%s, %s, %s, %s, NULL, %s, %s)",
+                [artifact_id, node_id, kind, parent_id, json.dumps(stored), datetime.now()],
             )
-            node_id = f"BM{int(cursor.fetchone()['count']) + 2}"
-        cursor.execute(
-            "INSERT INTO analysis_artifacts "
-            "(id, node_id, kind, parent_id, tool_id, plan_json, created_at) "
-            "VALUES (%s, %s, %s, %s, NULL, %s, %s)",
-            [artifact_id, node_id, kind, parent_id, json.dumps(stored), datetime.now()],
-        )
-        contributing_count = insert_lineage(
-            cursor, artifact_id, [tuple(item) for item in candidate["lineage"]]
-        )
-        if contributing_count == 0:
-            raise ValueError("The accepted analysis has no contributing works")
-        if kind == "root":
-            cursor.execute(
-                "SELECT provider, institution_id, institution_ror, requested_from_year, "
-                "requested_to_year, completed_at, imported_work_count, source_filter "
-                "FROM snapshot_imports WHERE status = 'completed' "
-                "ORDER BY completed_at DESC, id DESC LIMIT 1"
+            contributing_count = insert_lineage(
+                cursor, artifact_id, [tuple(item) for item in candidate["lineage"]]
             )
-            snapshot = cursor.fetchone()
-            if snapshot:
-                completed = snapshot["completed_at"]
-                provenance = {
-                    "provider": snapshot["provider"],
-                    "institutionId": snapshot["institution_id"],
-                    "institutionRor": snapshot["institution_ror"],
-                    "fromYear": snapshot["requested_from_year"],
-                    "toYear": snapshot["requested_to_year"],
-                    "completedAt": completed.isoformat() if completed else None,
-                    "importedWorkCount": snapshot["imported_work_count"],
-                    "sourceFilter": snapshot["source_filter"],
-                }
-        connection.commit()
-        cursor.close()
+            if contributing_count == 0:
+                raise ValueError("The accepted analysis has no contributing works")
+            if kind == "root":
+                cursor.execute(
+                    "SELECT provider, institution_id, institution_ror, requested_from_year, "
+                    "requested_to_year, completed_at, imported_work_count, source_filter "
+                    "FROM snapshot_imports WHERE status = 'completed' "
+                    "ORDER BY completed_at DESC, id DESC LIMIT 1"
+                )
+                snapshot = cursor.fetchone()
+                if snapshot:
+                    completed = snapshot["completed_at"]
+                    provenance = {
+                        "provider": snapshot["provider"],
+                        "institutionId": snapshot["institution_id"],
+                        "institutionRor": snapshot["institution_ror"],
+                        "fromYear": snapshot["requested_from_year"],
+                        "toYear": snapshot["requested_to_year"],
+                        "completedAt": completed.isoformat() if completed else None,
+                        "importedWorkCount": snapshot["imported_work_count"],
+                        "sourceFilter": snapshot["source_filter"],
+                    }
+            connection.commit()
+            cursor.close()
+    except Exception as error:
+        fail_finalization(run_id, token, str(error))
+        record_event(
+            run_id, actor, "finalize_run", False,
+            {
+                "message": str(error),
+                "durationMs": round((perf_counter() - started_at) * 1000, 2),
+            },
+        )
+        raise
     presentation = describe_plan(plan, len(rows))
     artifact = {
         "artifactId": artifact_id,
@@ -597,7 +686,7 @@ def finalize_run(run_id: str, actor: str) -> Dict[str, Any]:
         )
     elif provenance is not None:
         artifact["provenance"] = provenance
-    update_run(run_id, status="finalized", artifact=artifact)
+    complete_finalization(run_id, token, claim["candidateId"], artifact)
     record_event(
         run_id, actor, "finalize_run", True,
         {

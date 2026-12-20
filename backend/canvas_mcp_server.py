@@ -4,6 +4,7 @@ Stdout is reserved for newline-delimited JSON-RPC. Diagnostics must go to stderr
 """
 
 import json
+import os
 import sys
 from typing import Any, Callable, Dict
 
@@ -29,6 +30,7 @@ def _object(properties: Dict[str, Any], required: list[str]) -> Dict[str, Any]:
 
 
 RUN_ID = {"type": "string", "minLength": 1}
+EVIDENCE_REF = {"type": "string", "pattern": "^ev_[a-f0-9]{32}$"}
 REF = {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,47}$"}
 DIMENSION = _object(
     {
@@ -179,8 +181,9 @@ TOOLS = [
                 "chart_type": {"type": "string", "enum": ["line", "bar", "scatter", "donut"]},
                 "encodings": {"type": "object", "additionalProperties": {"type": "string"}},
                 "selection_fields": {"type": "array", "items": {"type": "string"}},
+                "evidence_ref": EVIDENCE_REF,
             },
-            ["run_id", "chart_type", "encodings", "selection_fields"],
+            ["run_id", "chart_type", "encodings", "selection_fields", "evidence_ref"],
         ),
     },
     {
@@ -192,8 +195,15 @@ TOOLS = [
                 "decision": {"type": "string", "enum": ["accept", "revise", "reject"]},
                 "issues": {"type": "array", "items": {"type": "string"}},
                 "revision_instruction": {"type": ["string", "null"]},
+                "revision_kind": {
+                    "type": ["string", "null"], "enum": ["analysis", "chart", None]
+                },
+                "evidence_ref": EVIDENCE_REF,
             },
-            ["run_id", "decision", "issues", "revision_instruction"],
+            [
+                "run_id", "decision", "issues", "revision_instruction",
+                "revision_kind", "evidence_ref",
+            ],
         ),
     },
     {
@@ -221,11 +231,12 @@ def _dispatch(name: str, arguments: Dict[str, Any]) -> Any:
         "evaluator_inspect_candidate": lambda: inspect_candidate(str(run_id), "evaluator"),
         "visualizer_set_chart": lambda: set_chart(
             str(run_id), arguments["chart_type"], arguments["encodings"],
-            arguments["selection_fields"], "visualizer",
+            arguments["selection_fields"], "visualizer", arguments["evidence_ref"],
         ),
         "evaluator_submit": lambda: submit_evaluation(
             str(run_id), arguments["decision"], arguments["issues"],
-            arguments["revision_instruction"], "evaluator",
+            arguments["revision_instruction"], "evaluator", arguments["evidence_ref"],
+            arguments["revision_kind"],
         ),
         "orchestrator_get_status": lambda: compact_status(str(run_id)),
         "orchestrator_finalize": lambda: finalize_run(str(run_id), "orchestrator"),
@@ -236,7 +247,9 @@ def _dispatch(name: str, arguments: Dict[str, Any]) -> Any:
 
 
 def _send(payload: Dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    # The outer JSON-RPC envelope must be writable even when Windows supplies a
+    # legacy text stream such as CP1252. JSON escapes preserve exact Unicode.
+    sys.stdout.write(json.dumps(payload, ensure_ascii=True, default=str) + "\n")
     sys.stdout.flush()
 
 
@@ -257,6 +270,9 @@ def _result(request_id: Any, value: Any) -> None:
 
 def _error(request_id: Any, error: Exception) -> None:
     value = {"ok": False, "error": type(error).__name__, "message": str(error)}
+    detail = getattr(error, "detail", None)
+    if callable(detail):
+        value.update(detail())
     text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     _send(
         {
@@ -317,4 +333,10 @@ def serve() -> None:
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    os.environ.setdefault("PYTHONUTF8", "1")
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="strict")
     serve()

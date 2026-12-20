@@ -1,19 +1,28 @@
+import io
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.agent_runtime import run_harness
+from backend.agent_runtime import (
+    AgentRuntimeError,
+    StageExecution,
+    _invoke_stage,
+    run_harness,
+)
 from backend.analytics_compiler import compile_lineage_query, compile_plan
-from backend.canvas_mcp_server import TOOLS
+from backend.canvas_mcp_server import TOOLS, _error, _result
 from backend.canonical_plan import canonical_plan_from_dict
 from backend.artifact_engine import filter_children, reconcile_metric_evidence
 from backend.field_resolver import resolve_operation_values
 from backend.harness_engine import (
     execute_draft,
     finalize_run,
+    inspect_candidate,
     planning_task,
     save_draft,
     set_chart,
@@ -21,7 +30,18 @@ from backend.harness_engine import (
     submit_evaluation,
     validate_draft,
 )
-from backend.harness_store import create_run, get_events, get_run, update_run
+from backend.harness_store import (
+    CoordinationError,
+    claim_execution,
+    claim_finalization,
+    complete_execution,
+    create_run,
+    fail_execution,
+    get_events,
+    get_run,
+    get_run_summary,
+    update_run,
+)
 from backend.operation_plan import assemble_operations
 
 
@@ -261,9 +281,15 @@ class HarnessTest(unittest.TestCase):
         )
         update_run(
             run_id, status="executed",
-            candidate={"rows": rows, "lineage": [], "metricReconciliation": evidence},
+            candidate={
+                "rows": rows, "lineage": [], "rowCount": len(rows),
+                "metricReconciliation": evidence,
+            },
         )
-        accepted = submit_evaluation(run_id, "accept", [], None, "evaluator")
+        evidence_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        accepted = submit_evaluation(
+            run_id, "accept", [], None, "evaluator", evidence_ref
+        )
         self.assertEqual(accepted["decision"], "accept")
 
     def test_distinct_work_reconciliation_rejects_real_per_mark_mismatch(self):
@@ -292,10 +318,16 @@ class HarnessTest(unittest.TestCase):
         )
         update_run(
             run_id, status="executed",
-            candidate={"rows": [], "lineage": [], "metricReconciliation": evidence},
+            candidate={
+                "rows": [], "lineage": [], "rowCount": 0,
+                "metricReconciliation": evidence,
+            },
         )
+        evidence_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
         with self.assertRaisesRegex(ValueError, "disagree with lineage"):
-            submit_evaluation(run_id, "accept", [], None, "evaluator")
+            submit_evaluation(
+                run_id, "accept", [], None, "evaluator", evidence_ref
+            )
 
     def test_ranked_truncated_result_is_not_treated_as_partition(self):
         plan = assemble_operations(
@@ -651,6 +683,15 @@ class HarnessTest(unittest.TestCase):
         self.assertNotIn("planner_save_draft", names)
         self.assertNotIn("planner_validate_draft", names)
         self.assertNotIn("run_sql", names)
+        by_name = {tool["name"]: tool for tool in TOOLS}
+        self.assertIn(
+            "evidence_ref",
+            by_name["evaluator_submit"]["inputSchema"]["required"],
+        )
+        self.assertIn(
+            "evidence_ref",
+            by_name["visualizer_set_chart"]["inputSchema"]["required"],
+        )
 
     def test_executor_is_direct_and_specialists_are_conditional(self):
         config = json.loads(
@@ -662,7 +703,7 @@ class HarnessTest(unittest.TestCase):
             if item["effect"] == "allow"
         }
         self.assertIn("canvas_executor_execute", allowed)
-        self.assertIn("chartReviewNeeded", executor["system"])
+        self.assertIn("ordered stage driver", executor["system"])
         self.assertNotIn("After it succeeds, delegate", executor["system"])
 
     def test_selected_ask_contract_keeps_server_owned_selection(self):
@@ -693,12 +734,15 @@ class HarnessTest(unittest.TestCase):
             {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
         )
         save_draft(run_id, annual_plan(), "planner")
-        candidate = {"rows": [{"year": 2020, "works": 1}], "lineage": []}
+        candidate = {
+            "rows": [{"year": 2020, "works": 1}], "lineage": [], "rowCount": 1,
+        }
         update_run(run_id, status="executed", candidate=candidate)
+        evidence_ref = inspect_candidate(run_id, "visualizer")["evidenceRef"]
         set_chart(
             run_id, "bar",
             {"key": "year", "label": "year", "value": "works"},
-            ["year"], "visualizer",
+            ["year"], "visualizer", evidence_ref,
         )
         self.assertEqual(get_run(run_id)["candidate"], candidate)
 
@@ -708,15 +752,20 @@ class HarnessTest(unittest.TestCase):
             {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
         )
         save_draft(run_id, annual_plan(), "planner")
-        candidate = {"rows": [{"year": 2020, "works": 1}], "lineage": []}
+        candidate = {
+            "rows": [{"year": 2020, "works": 1}], "lineage": [], "rowCount": 1,
+        }
         update_run(run_id, status="executed", candidate=candidate)
+        evaluator_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
         submit_evaluation(
-            run_id, "revise", ["Use a bar chart"], "Change only the chart", "evaluator"
+            run_id, "revise", ["Use a bar chart"], "Change only the chart",
+            "evaluator", evaluator_ref, "chart",
         )
+        visualizer_ref = inspect_candidate(run_id, "visualizer")["evidenceRef"]
         set_chart(
             run_id, "bar",
             {"key": "year", "label": "year", "value": "works"},
-            ["year"], "visualizer",
+            ["year"], "visualizer", visualizer_ref,
         )
         revised = get_run(run_id)
         self.assertEqual(revised["status"], "visualized")
@@ -728,13 +777,23 @@ class HarnessTest(unittest.TestCase):
             "root", "question",
             {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
         )
-        with self.assertRaisesRegex(ValueError, "accepted"):
+        with self.assertRaisesRegex(ValueError, "acceptance"):
             finalize_run(run_id, "orchestrator")
-        update_run(run_id, status="executed", candidate={"rows": [{"x": 1}]})
-        first = submit_evaluation(run_id, "revise", ["wrong measure"], "change measure", "evaluator")
+        update_run(
+            run_id, status="executed", candidate={"rows": [{"x": 1}], "rowCount": 1}
+        )
+        first_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        first = submit_evaluation(
+            run_id, "revise", ["wrong measure"], "change measure",
+            "evaluator", first_ref, "analysis",
+        )
         self.assertEqual(first["decision"], "revise")
         update_run(run_id, status="executed")
-        second = submit_evaluation(run_id, "revise", ["still wrong"], "retry", "evaluator")
+        second_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        second = submit_evaluation(
+            run_id, "revise", ["still wrong"], "retry",
+            "evaluator", second_ref, "analysis",
+        )
         self.assertEqual(second["decision"], "reject")
         self.assertIn("bounded revision", second["issues"][-1])
 
@@ -766,9 +825,11 @@ class HarnessTest(unittest.TestCase):
         submit_operations(run_id, annual_operations(), "planner")
         execute_draft(run_id, "executor")
         first_plan_ref = get_run(run_id)["candidate"]["planRef"]
+        first_evidence = inspect_candidate(run_id, "evaluator")["evidenceRef"]
         submit_evaluation(
             run_id, "revise", ["Year range must begin in 2021"],
             "Change the explicit year filter to 2021-2025", "evaluator",
+            first_evidence, "analysis",
         )
         task = planning_task(run_id)
         self.assertEqual(task["revision"]["currentOperations"]["filters"][0]["value"], [2020, 2025])
@@ -789,7 +850,10 @@ class HarnessTest(unittest.TestCase):
         execute_draft(run_id, "executor")
         fresh = get_run(run_id)["candidate"]
         self.assertNotEqual(fresh["planRef"], first_plan_ref)
-        accepted = submit_evaluation(run_id, "accept", [], None, "evaluator")
+        fresh_evidence = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        accepted = submit_evaluation(
+            run_id, "accept", [], None, "evaluator", fresh_evidence
+        )
         self.assertEqual(accepted["decision"], "accept")
 
     def test_rejected_candidate_cannot_finalize_or_create_artifact(self):
@@ -797,11 +861,296 @@ class HarnessTest(unittest.TestCase):
             "root", "question",
             {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
         )
-        update_run(run_id, status="executed", candidate={"rows": [{"x": 1}]})
-        submit_evaluation(run_id, "reject", ["unsupported semantics"], None, "evaluator")
-        with self.assertRaisesRegex(ValueError, "accepted"):
+        update_run(
+            run_id, status="executed", candidate={"rows": [{"x": 1}], "rowCount": 1}
+        )
+        evidence_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        submit_evaluation(
+            run_id, "reject", ["unsupported semantics"], None,
+            "evaluator", evidence_ref,
+        )
+        with self.assertRaisesRegex(ValueError, "acceptance"):
             finalize_run(run_id, "orchestrator")
         self.assertIsNone(get_run(run_id)["artifact"])
+
+    def test_evaluation_requires_current_candidate_evidence(self):
+        def executed_run(label):
+            run_id = create_run(
+                "root", label,
+                {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+            )
+            update_run(
+                run_id, status="executed",
+                candidate={"rows": [{"x": 1}], "lineage": [], "rowCount": 1},
+            )
+            return run_id
+
+        first = executed_run("first")
+        second = executed_run("second")
+        first_ref = inspect_candidate(first, "evaluator")["evidenceRef"]
+
+        with self.assertRaisesRegex(ValueError, "requires a candidate evidence"):
+            submit_evaluation(first, "reject", ["bad"], None, "evaluator", "")
+        with self.assertRaisesRegex(CoordinationError, "foreign, or stale"):
+            submit_evaluation(
+                first, "reject", ["bad"], None, "evaluator", "ev_" + "0" * 32
+            )
+        with self.assertRaisesRegex(CoordinationError, "foreign, or stale"):
+            submit_evaluation(second, "reject", ["bad"], None, "evaluator", first_ref)
+        self.assertEqual(get_run_summary(first)["status"], "executed")
+        self.assertEqual(get_run_summary(second)["status"], "executed")
+
+        update_run(
+            first, status="executed",
+            candidate={"rows": [{"x": 2}], "lineage": [], "rowCount": 1},
+        )
+        with self.assertRaisesRegex(CoordinationError, "foreign, or stale"):
+            submit_evaluation(first, "reject", ["stale"], None, "evaluator", first_ref)
+        current_ref = inspect_candidate(first, "evaluator")["evidenceRef"]
+        accepted = submit_evaluation(
+            first, "accept", [], None, "evaluator", current_ref
+        )
+        self.assertEqual(accepted["candidateId"], get_run(first)["candidate_id"])
+
+    def test_chart_change_invalidates_prior_evidence(self):
+        run_id = create_run(
+            "root", "annual works",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        save_draft(run_id, annual_plan(), "planner")
+        update_run(
+            run_id, status="executed",
+            candidate={"rows": [{"year": 2020, "works": 1}], "rowCount": 1},
+        )
+        stale_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        chart_ref = inspect_candidate(run_id, "visualizer")["evidenceRef"]
+        set_chart(
+            run_id, "bar",
+            {"key": "year", "label": "year", "value": "works"},
+            ["year"], "visualizer", chart_ref,
+        )
+        with self.assertRaisesRegex(CoordinationError, "foreign, or stale"):
+            submit_evaluation(
+                run_id, "reject", ["stale chart"], None, "evaluator", stale_ref
+            )
+        self.assertEqual(get_run_summary(run_id)["status"], "visualized")
+        current_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        submit_evaluation(run_id, "accept", [], None, "evaluator", current_ref)
+
+    @patch("backend.harness_engine.execute_candidate")
+    def test_early_inspection_and_stale_rejection_cannot_poison_execution(
+        self, execute_candidate
+    ):
+        execute_candidate.return_value = {
+            "_rows": [{"publication": "W1", "publication_year": 2020, "citation": 2}],
+            "_lineage": [("W1", "W1")],
+            "resultFields": [], "rowCount": 1, "effectiveScopeCount": 1,
+            "rootScopeCount": 1, "contributingWorkCount": 1,
+            "scopeContained": True, "lineageValidated": True,
+            "metricReconciliation": None, "sql": "SELECT", "parameters": [],
+            "elapsedMs": 1.0,
+        }
+        run_id = create_run(
+            "root", "scatter",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        with self.assertRaises(CoordinationError):
+            inspect_candidate(run_id, "evaluator")
+        execute_draft(run_id, "executor")
+        with self.assertRaises(CoordinationError):
+            submit_evaluation(
+                run_id, "reject", ["inspection failed"], None,
+                "evaluator", "ev_" + "0" * 32,
+            )
+        self.assertEqual(get_run_summary(run_id)["status"], "executed")
+        current_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        submit_evaluation(run_id, "accept", [], None, "evaluator", current_ref)
+
+    @patch("backend.harness_engine.execute_candidate")
+    def test_duplicate_execution_is_atomically_blocked(self, execute_candidate):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def delayed(*_args):
+            entered.set()
+            self.assertTrue(release.wait(2))
+            return {
+                "_rows": [{"publication_year": 2020, "work_count": 1}],
+                "_lineage": [("2020", "W1")], "resultFields": [],
+                "rowCount": 1, "effectiveScopeCount": 1, "rootScopeCount": 1,
+                "contributingWorkCount": 1, "scopeContained": True,
+                "lineageValidated": True, "metricReconciliation": None,
+                "sql": "SELECT", "parameters": [], "elapsedMs": 1.0,
+            }
+
+        execute_candidate.side_effect = delayed
+        run_id = create_run(
+            "root", "annual",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(execute_draft, run_id, "executor-1")
+            self.assertTrue(entered.wait(2))
+            with self.assertRaisesRegex(CoordinationError, "already in progress"):
+                execute_draft(run_id, "executor-2")
+            release.set()
+            self.assertTrue(first.result()["ok"])
+        self.assertEqual(get_run_summary(run_id)["status"], "executed")
+
+    def test_stale_execution_and_duplicate_finalization_claims_are_blocked(self):
+        run_id = create_run(
+            "root", "annual",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        claim = claim_execution(run_id)
+        with self.assertRaisesRegex(CoordinationError, "Stale execution"):
+            complete_execution(
+                run_id, claim["claimToken"], claim["plan_generation"] + 1,
+                {"rows": [], "lineage": [], "rowCount": 0}, {},
+            )
+
+        accepted_run = create_run(
+            "root", "accepted",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        update_run(
+            accepted_run, status="executed",
+            candidate={"rows": [{"x": 1}], "lineage": [], "rowCount": 1},
+        )
+        evidence_ref = inspect_candidate(accepted_run, "evaluator")["evidenceRef"]
+        submit_evaluation(
+            accepted_run, "accept", [], None, "evaluator", evidence_ref
+        )
+        first_claim = claim_finalization(accepted_run)
+        self.assertFalse(first_claim["reused"])
+        with self.assertRaisesRegex(CoordinationError, "Finalization requires"):
+            claim_finalization(accepted_run)
+
+    def test_execution_claims_are_isolated_between_runs(self):
+        run_ids = []
+        for label in ("first", "second"):
+            run_id = create_run(
+                "root", label,
+                {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+            )
+            submit_operations(run_id, annual_operations(), "planner")
+            run_ids.append(run_id)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            claims = list(pool.map(claim_execution, run_ids))
+        self.assertEqual({claim["id"] for claim in claims}, set(run_ids))
+        self.assertTrue(all(claim["status"] == "executing" for claim in claims))
+
+    def test_stage_driver_never_advances_on_background_acknowledgement(self):
+        run_id = create_run(
+            "root", "annual",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        acknowledgement = StageExecution(
+            "canvas-planner", "background-1", 1.0, 1, ("subagent",), "started"
+        )
+        with patch("backend.agent_runtime.shutil.which", return_value="opencode"), patch(
+            "backend.agent_runtime._invoke_stage", return_value=acknowledgement
+        ) as invoke:
+            with self.assertRaisesRegex(AgentRuntimeError, "without advancing"):
+                run_harness(run_id, database_password="secret")
+        self.assertEqual([call.args[1] for call in invoke.call_args_list], ["canvas-planner"])
+        self.assertEqual(get_run_summary(run_id)["status"], "created")
+
+    def test_stage_driver_stops_on_execution_failure(self):
+        run_id = create_run(
+            "root", "annual",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        claim = claim_execution(run_id)
+        fail_execution(run_id, claim["claimToken"], "database unavailable")
+        with patch("backend.agent_runtime._invoke_stage") as invoke:
+            with self.assertRaisesRegex(AgentRuntimeError, "automatic replanning") as raised:
+                run_harness(run_id, database_password="secret")
+        self.assertEqual(
+            raised.exception.details["error"]["message"], "database unavailable"
+        )
+        invoke.assert_not_called()
+        self.assertEqual(get_run_summary(run_id)["status"], "execution_failed")
+
+    @patch("backend.harness_engine.execute_candidate")
+    def test_stage_driver_orders_roles_by_authoritative_state(self, execute_candidate):
+        execute_candidate.return_value = {
+            "_rows": [{"publication_year": 2020, "work_count": 1}],
+            "_lineage": [("2020", "W1")], "resultFields": [],
+            "rowCount": 1, "effectiveScopeCount": 1, "rootScopeCount": 1,
+            "contributingWorkCount": 1, "scopeContained": True,
+            "lineageValidated": True, "metricReconciliation": None,
+            "sql": "SELECT", "parameters": [], "elapsedMs": 1.0,
+        }
+        run_id = create_run(
+            "root", "annual",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        order = []
+
+        def invoke(_executable, agent, current_run, **_kwargs):
+            order.append(agent)
+            status = get_run_summary(current_run)["status"]
+            if agent == "canvas-planner":
+                self.assertEqual(status, "created")
+                submit_operations(current_run, annual_operations(), "planner")
+            elif agent == "canvas-executor":
+                self.assertEqual(status, "planned")
+                execute_draft(current_run, "executor")
+            elif agent == "canvas-evaluator":
+                self.assertEqual(status, "executed")
+                evidence_ref = inspect_candidate(current_run, "evaluator")["evidenceRef"]
+                submit_evaluation(
+                    current_run, "accept", [], None, "evaluator", evidence_ref
+                )
+            return StageExecution(agent, f"session-{agent}", 1.0, 1, (), "ok")
+
+        def finalize(current_run, _actor):
+            update_run(
+                current_run, status="finalized", artifact={"artifactId": "artifact-1"}
+            )
+            return {"ok": True, "artifactId": "artifact-1"}
+
+        with patch("backend.agent_runtime.shutil.which", return_value="opencode"), patch(
+            "backend.agent_runtime._invoke_stage", side_effect=invoke
+        ), patch("backend.harness_engine.finalize_run", side_effect=finalize):
+            result = run_harness(run_id, database_password="secret")
+        self.assertEqual(
+            order, ["canvas-planner", "canvas-executor", "canvas-evaluator"]
+        )
+        self.assertEqual(get_run_summary(run_id)["status"], "finalized")
+        self.assertEqual(len(result.stages), 3)
+
+    def test_mcp_writer_round_trips_unicode_on_utf8_and_cp1252(self):
+        value = {
+            "title": "Şule – nghiên cứu",
+            "nested": {"rows": [{"name": "İstanbul"}]},
+        }
+
+        def capture(encoding, writer):
+            buffer = io.BytesIO()
+            stream = io.TextIOWrapper(buffer, encoding=encoding, errors="strict")
+            with patch("backend.canvas_mcp_server.sys.stdout", stream):
+                writer()
+                stream.flush()
+                raw = buffer.getvalue()
+            stream.detach()
+            return json.loads(raw.decode(encoding))
+
+        for encoding in ("utf-8", "cp1252"):
+            success = capture(encoding, lambda: _result(1, value))
+            self.assertEqual(success["result"]["structuredContent"], value)
+            self.assertEqual(
+                json.loads(success["result"]["content"][0]["text"]), value
+            )
+            failure = capture(encoding, lambda: _error(2, ValueError("Başlık Ş")))
+            self.assertEqual(
+                failure["result"]["structuredContent"]["message"], "Başlık Ş"
+            )
 
     @patch("backend.artifact_engine.read_database_config", return_value=object())
     @patch("backend.artifact_engine.root_context")
@@ -842,7 +1191,9 @@ class HarnessTest(unittest.TestCase):
             ),
             stderr="",
         )
-        result = run_harness("run-1", database_password="secret")
+        result = _invoke_stage(
+            "opencode", "canvas-planner", "run-1", database_password="secret"
+        )
         self.assertEqual(run.call_args.kwargs["input"], "run_id: run-1")
         self.assertEqual(run.call_args.kwargs["env"]["MYSQL_PASSWORD"], "secret")
         self.assertEqual(result.tool_calls, ("subagent",))

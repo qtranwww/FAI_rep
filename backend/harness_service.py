@@ -10,21 +10,18 @@ def _run_and_result(run_id: str) -> Dict[str, Any]:
     execution = run_harness(
         run_id, database_password=read_database_config().password
     )
-    record_event(run_id, "opencode", "orchestrator_session", True, execution.trace())
+    record_event(run_id, "opencode", "ordered_stage_driver", True, execution.trace())
     state = public_run(run_id, include_events=True)
     if state["status"] == "finalized" and state["artifact"]:
         artifact = dict(state["artifact"])
-        delegation_count = sum(
-            1 for tool in execution.tool_calls
-            if tool == "subagent" or "subagent" in tool or tool == "task"
-        )
         artifact["diagnostics"] = {
             **artifact.get("diagnostics", {}),
             "orchestrator": execution.trace(),
             "harnessTrace": state["events"],
             "harnessElapsedMs": execution.elapsed_ms,
             "toolCallCount": len(execution.tool_calls),
-            "agentDelegations": delegation_count,
+            "agentDelegations": 0,
+            "stageCount": len(execution.stages),
         }
         return artifact
     evaluation = state.get("evaluation") or {}

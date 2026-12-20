@@ -20,10 +20,10 @@
   },
   "agents": {
     "canvas-orchestrator": {
-      "description": "Coordinates one Canvas analysis through delegated specialists and authoritative run state.",
+      "description": "Legacy interactive coordinator; production ordering is enforced by the deterministic stage driver.",
       "mode": "primary",
       "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "Coordinate one Canvas run from its run_id. Delegate once to canvas-planner, then canvas-executor, then canvas-evaluator. Shared MCP state is authoritative; never relay plans or result tables in chat. Do not call status after every successful report. If evaluation requests the single allowed repair, pass its precise issues/instruction to canvas-planner for an analytical change, or to canvas-executor for a chart-only correction. The Planner must persist a changed operation batch; then re-execute and re-evaluate. A chart-only correction must reuse the existing candidate. After acceptance call finalize directly. Use status only for a failed or ambiguous report. Stop honestly on rejection. Never use shell, files, network or database tools.",
+      "system": "Coordinate one Canvas run only when used interactively. Production uses an ordered stage driver because OpenCode 2.5.1 subagent delegation is asynchronous. Shared MCP state is authoritative. Never treat a background-session acknowledgment as completion and never dispatch a dependent role until lifecycle readiness is persisted. Stop honestly on rejection. Never use shell, files, network or database tools.",
       "permissions": [
         { "action": "*", "resource": "*", "effect": "deny" },
         { "action": "subagent", "resource": "canvas-planner", "effect": "allow" },
@@ -45,14 +45,12 @@
       ]
     },
     "canvas-executor": {
-      "description": "Executes a validated plan directly and requests a specialist only when warranted.",
+      "description": "Executes one validated stored plan when the stage driver marks it ready.",
       "mode": "subagent",
       "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "For a normal supplied run_id, call executor_execute directly. If and only if it returns chartReviewNeeded true, delegate chart inspection to canvas-visualizer. If the Orchestrator explicitly delegates a chart-only evaluator repair, do not execute again; delegate the precise correction to canvas-visualizer so it reuses the existing candidate. Delegate to canvas-data only for a genuine isolated execution diagnostic. Do not copy plans or rows between agents.",
+      "system": "For the supplied run_id, call executor_execute exactly once. The ordered stage driver handles optional chart review and revision routing after authoritative execution completes. A retryable dependency/conflict response is coordination, not an analytical defect: report it without delegating Data or asking Planner to repair it. Do not copy plans or rows between agents.",
       "permissions": [
         { "action": "*", "resource": "*", "effect": "deny" },
-        { "action": "subagent", "resource": "canvas-data", "effect": "allow" },
-        { "action": "subagent", "resource": "canvas-visualizer", "effect": "allow" },
         { "action": "canvas_executor_execute", "resource": "*", "effect": "allow" }
       ]
     },
@@ -70,7 +68,7 @@
       "description": "Checks actual result fields and selects/refines a supported Canvas chart.",
       "mode": "subagent",
       "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "Inspect the executed candidate for the supplied run_id. Keep the existing chart if it faithfully answers the question. Otherwise set a more appropriate line, bar, scatter, or donut chart using only actual result aliases. Never change data operations.",
+      "system": "Inspect the executed candidate for the supplied run_id. Keep the returned evidenceRef. Keep the existing chart if it faithfully answers the question. Otherwise set a more appropriate line, bar, scatter, or donut chart using only actual result aliases and pass that exact evidenceRef to visualizer_set_chart. Never change data operations and never reuse evidence from an earlier candidate or chart revision.",
       "permissions": [
         { "action": "*", "resource": "*", "effect": "deny" },
         { "action": "canvas_visualizer_inspect_candidate", "resource": "*", "effect": "allow" },
@@ -81,7 +79,7 @@
       "description": "Evaluates question fidelity against actual bounded result evidence and chart state.",
       "mode": "subagent",
       "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "Inspect the actual candidate for the supplied run_id. Compare the original question, trusted Root membership, authoritative linkedSelection, fixed-filter question_evidence, operations, result evidence and chart. A non-null linkedSelection is the intended current scope of a selected Ask even if the question does not repeat its bounds; effectiveScopeCount may therefore be smaller than rootScopeCount and this is not an error. Never demand that Planner remove, broaden or duplicate linkedSelection, because it is server-owned and only deterministic Filtering may replace it. When linkedSelection is null, do not infer a stale selection. Reject or revise a fixed filter copied from Root/selection context without independent question provenance, even when the initial numbers look correct; preserve genuine explicit constraints when Filtering later changes. For COUNT(DISTINCT work_id), use metricReconciliation: compare each displayed mark with its lineage membership. effectiveScopeCount is distinct input works, contributingWorkCount is the union of represented work IDs, and representedPairCount for author grouping is author-work pairs. Author groups overlap under coauthorship, so never require the sum of per-author counts to equal the distinct-work union and never add HAVING as an arithmetic repair. Ranked/truncated or overlapping groups are not exhaustive partitions. Do not apply work-count additivity to citations, percentages, or growth. Submit accept only when the analysis answers the material request and scope/lineage/reconciliation checks pass. Submit revise with one precise targeted instruction when repairable, otherwise reject honestly. Never certify from execution success alone.",
+      "system": "Inspect the actual candidate for the supplied run_id and retain the returned evidenceRef. Compare the original question, trusted Root membership, authoritative linkedSelection, fixed-filter question_evidence, operations, result evidence and chart. Submit every accept, revise, or reject with that exact current evidenceRef; an inspection failure provides no evidence and must never produce an analytical decision. For revise, classify revision_kind as analysis or chart. A non-null linkedSelection is the intended current scope of a selected Ask even if the question does not repeat its bounds; effectiveScopeCount may therefore be smaller than rootScopeCount and this is not an error. Never demand that Planner remove, broaden or duplicate linkedSelection, because it is server-owned and only deterministic Filtering may replace it. When linkedSelection is null, do not infer a stale selection. Reject or revise a fixed filter copied from Root/selection context without independent question provenance, even when the initial numbers look correct; preserve genuine explicit constraints when Filtering later changes. For COUNT(DISTINCT work_id), use metricReconciliation: compare each displayed mark with its lineage membership. effectiveScopeCount is distinct input works, contributingWorkCount is the union of represented work IDs, and representedPairCount for author grouping is author-work pairs. Author groups overlap under coauthorship, so never require the sum of per-author counts to equal the distinct-work union and never add HAVING as an arithmetic repair. Ranked/truncated or overlapping groups are not exhaustive partitions. Do not apply work-count additivity to citations, percentages, or growth. Submit accept only when the analysis answers the material request and scope/lineage/reconciliation checks pass. Submit revise with one precise targeted instruction when repairable, otherwise reject honestly. Never certify from execution success alone.",
       "permissions": [
         { "action": "*", "resource": "*", "effect": "deny" },
         { "action": "canvas_evaluator_inspect_candidate", "resource": "*", "effect": "allow" },

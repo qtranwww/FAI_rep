@@ -105,6 +105,7 @@ export interface AnalysisDiagnostics {
   agentDelegations?: number
   toolCallCount?: number
   harnessElapsedMs?: number
+  stageCount?: number
   executionElapsedMs?: number
   artifactPersistenceMs?: number
   agentTrace?: Array<{
@@ -121,6 +122,13 @@ export interface AnalysisDiagnostics {
     elapsedMs: number
     eventCount: number
     toolCalls: string[]
+    stages?: Array<{
+      agent: string
+      sessionId: string | null
+      elapsedMs: number
+      eventCount: number
+      toolCalls: string[]
+    }>
   }
   harnessTrace?: Array<{
     actor: string
