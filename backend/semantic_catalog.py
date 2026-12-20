@@ -66,7 +66,10 @@ FIELDS: Dict[str, FieldSpec] = {
         "dimension",
         "author_work",
         relationship="authorship",
-        description="An authorship relation on an imported work.",
+        description=(
+            "An author-work relation. Author groups overlap under coauthorship; the sum of "
+            "per-author distinct-work counts is author-work pairs, not unique publications."
+        ),
     ),
     "authorship.is_fsu_affiliated": FieldSpec(
         "authorship.is_fsu_affiliated",
@@ -74,7 +77,10 @@ FIELDS: Dict[str, FieldSpec] = {
         "relationship_attribute",
         "author_work",
         relationship="authorship",
-        description="FSU affiliation recorded for that author on that work.",
+        description=(
+            "FSU affiliation recorded for that author on that work at publication time. "
+            "FSU author productivity counts distinct authorized works per qualifying author."
+        ),
     ),
     "citation_bin": FieldSpec(
         "citation_bin", "category", "derived_dimension", "work"
@@ -88,7 +94,11 @@ MEASURES: Dict[str, MeasureSpec] = {
         "work_id",
         ("count_distinct",),
         "never_null",
-        "Distinct works in the effective population.",
+        (
+            "Distinct works at each displayed analytical mark. For author grouping this is "
+            "distinct authorized works per author; coauthored works legitimately occur in "
+            "multiple author groups."
+        ),
     ),
     "citation": MeasureSpec(
         "citation",
@@ -181,6 +191,15 @@ def capability_description() -> Dict[str, Any]:
         "chartTypes": sorted(CHART_TYPES),
         "derivedOperations": sorted(DERIVED_OPERATIONS),
         "selectionEncodings": SELECTION_ENCODINGS,
+        "countEvidenceSemantics": {
+            "effectiveScopeCount": "Distinct input works after fixed predicates and linked selection.",
+            "contributingWorkCount": "Distinct union of represented contributing work IDs.",
+            "perMarkDistinctWorkCount": "Distinct lineage works for one displayed mark.",
+            "authorWorkPairs": (
+                "Sum of per-author counts; may exceed the contributing-work union because "
+                "coauthored works belong to multiple author groups."
+            ),
+        },
         "specializedOperations": {
             "single_ranked_fsu_author": {
                 "result": "Exactly one author-derived work population",

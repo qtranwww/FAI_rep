@@ -155,9 +155,17 @@ def assemble_operations(
 
     predicates: list[Dict[str, Any]] = []
     for item in filter_ops:
-        allowed = {"field", "operator", "value", "source"}
+        allowed = {"field", "operator", "value", "source", "question_evidence"}
         if set(item) - allowed or not {"field", "operator", "value"}.issubset(item):
             raise ValueError("Each filter requires field, operator and value")
+        if run_kind == "child" and (
+            not isinstance(item.get("question_evidence"), str)
+            or not item["question_evidence"].strip()
+        ):
+            raise ValueError(
+                "Child fixed filters require question_evidence from the user's question; "
+                "do not copy Root scope or linkedSelection values into filters"
+            )
         predicate = dict(item)
         if "source" not in predicate and FIELDS[predicate["field"]].relationship:
             predicate["source"] = "relationship"
@@ -347,6 +355,10 @@ def compact_operations(plan: CanonicalPlan) -> Dict[str, Any]:
                 "operator": item.operator,
                 "value": item.value,
                 **({"source": item.source} if item.source != "fixed" else {}),
+                **(
+                    {"question_evidence": item.question_evidence}
+                    if item.question_evidence else {}
+                ),
             }
             for item in plan.predicates
         ],

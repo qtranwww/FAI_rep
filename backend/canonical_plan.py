@@ -32,6 +32,7 @@ class PredicateSpec:
     operator: str
     value: Any
     source: str = "fixed"
+    question_evidence: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -120,7 +121,7 @@ def _alias(value: Any, label: str) -> str:
 
 def _predicate(value: Dict[str, Any]) -> PredicateSpec:
     if not isinstance(value, dict) or set(value) - {
-        "field", "operator", "value", "source"
+        "field", "operator", "value", "source", "question_evidence"
     }:
         raise PlanValidationError("Invalid predicate schema")
     field_id = value.get("field")
@@ -131,6 +132,13 @@ def _predicate(value: Dict[str, Any]) -> PredicateSpec:
     if source not in {"fixed", "relationship"}:
         raise PlanValidationError("Unsupported predicate source")
     raw = value.get("value")
+    question_evidence = value.get("question_evidence")
+    if question_evidence is not None and (
+        not isinstance(question_evidence, str)
+        or not question_evidence.strip()
+        or len(question_evidence) > 240
+    ):
+        raise PlanValidationError("Predicate question evidence must be concise text")
     field_type = FIELDS[field_id].value_type
     if source == "fixed" and field_id not in {
         "publication_year", "cited_by_count", "open_access_status"
@@ -192,7 +200,10 @@ def _predicate(value: Dict[str, Any]) -> PredicateSpec:
         values = raw if isinstance(raw, list) else [raw]
         if any(value not in {"open", "closed", "unknown"} for value in values):
             raise PlanValidationError("Invalid open-access category")
-    return PredicateSpec(str(field_id), str(operator), raw, str(source))
+    return PredicateSpec(
+        str(field_id), str(operator), raw, str(source),
+        question_evidence.strip() if question_evidence is not None else None,
+    )
 
 
 def canonical_plan_from_dict(

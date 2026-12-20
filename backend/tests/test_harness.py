@@ -9,7 +9,7 @@ from backend.agent_runtime import run_harness
 from backend.analytics_compiler import compile_lineage_query, compile_plan
 from backend.canvas_mcp_server import TOOLS
 from backend.canonical_plan import canonical_plan_from_dict
-from backend.artifact_engine import filter_children
+from backend.artifact_engine import filter_children, reconcile_metric_evidence
 from backend.field_resolver import resolve_operation_values
 from backend.harness_engine import (
     execute_draft,
@@ -166,6 +166,158 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("ORDER BY work_count DESC", compiled.sql)
         self.assertIn("LIMIT 10", compiled.sql)
 
+    def test_custom_top_n_is_preserved_for_authors_and_fields(self):
+        cases = (
+            (
+                "author",
+                [
+                    {
+                        "field": "authorship.is_fsu_affiliated",
+                        "operator": "eq",
+                        "value": True,
+                        "question_evidence": "FSU authors",
+                    }
+                ],
+            ),
+            ("research_field", []),
+        )
+        scopes = (
+            ("root", {"kind": "works", "artifact_id": None}, None),
+            (
+                "child",
+                {"kind": "root_membership", "artifact_id": "root-1"},
+                {"startYear": 2020, "endYear": 2021},
+            ),
+        )
+
+        for dimension, filters in cases:
+            for limit in (1, 2, 4, 7, 8, 13, 50):
+                for run_kind, scope, linked_selection in scopes:
+                    with self.subTest(
+                        dimension=dimension, limit=limit, run_kind=run_kind
+                    ):
+                        plan = assemble_operations(
+                            {
+                                "dimensions": [{"field": dimension}],
+                                "metrics": [
+                                    {
+                                        "measure": "work_count",
+                                        "aggregation": "count_distinct",
+                                    }
+                                ],
+                                "filters": filters,
+                                "sort": [
+                                    {"by": "work_count", "direction": "desc"}
+                                ],
+                                "limit": limit,
+                            },
+                            scope=scope,
+                            linked_selection=linked_selection,
+                            run_kind=run_kind,
+                        )
+                        compiled = compile_plan(plan)
+
+                        self.assertEqual(plan.limit, limit)
+                        self.assertIsNone(plan.population)
+                        self.assertIn(f"LIMIT {limit}", compiled.sql)
+                        self.assertIn("ORDER BY work_count DESC", compiled.sql)
+                        if run_kind == "child":
+                            self.assertEqual(plan.linked_selection, linked_selection)
+                            self.assertIn("scope.artifact_id = %s", compiled.sql)
+                            self.assertIn("root-1", compiled.parameters)
+
+    def test_overlapping_author_counts_reconcile_as_pairs_not_unique_works(self):
+        plan = assemble_operations(
+            {
+                "dimensions": [{"field": "author"}],
+                "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+                "filters": [
+                    {"field": "authorship.is_fsu_affiliated", "operator": "eq", "value": True}
+                ],
+                "sort": [{"by": "work_count", "direction": "desc"}],
+                "limit": 8,
+            },
+            scope={"kind": "works", "artifact_id": None},
+            linked_selection=None,
+            run_kind="root",
+        )
+        rows = [
+            {"author": "A", "author_label": "Author A", "work_count": 2},
+            {"author": "B", "author_label": "Author B", "work_count": 2},
+        ]
+        evidence = reconcile_metric_evidence(
+            plan, rows,
+            [("A", "W1"), ("A", "W2"), ("B", "W2"), ("B", "W3")],
+        )
+        self.assertEqual(evidence["status"], "passed")
+        self.assertEqual(evidence["contributingWorkCount"], 3)
+        self.assertEqual(evidence["representedPairCount"], 4)
+        self.assertEqual(evidence["groupSemantics"], "overlapping_author_work_groups")
+        self.assertFalse(evidence["additiveCheck"]["applied"])
+
+        run_id = create_run(
+            "root", "top 8 most productive FSU authors",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        update_run(
+            run_id, status="executed",
+            candidate={"rows": rows, "lineage": [], "metricReconciliation": evidence},
+        )
+        accepted = submit_evaluation(run_id, "accept", [], None, "evaluator")
+        self.assertEqual(accepted["decision"], "accept")
+
+    def test_distinct_work_reconciliation_rejects_real_per_mark_mismatch(self):
+        plan = assemble_operations(
+            {
+                "dimensions": [{"field": "author"}],
+                "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+                "limit": 1,
+            },
+            scope={"kind": "works", "artifact_id": None},
+            linked_selection=None,
+            run_kind="root",
+        )
+        evidence = reconcile_metric_evidence(
+            plan,
+            [{"author": "A", "author_label": "Author A", "work_count": 3}],
+            [("A", "W1"), ("A", "W2")],
+        )
+        self.assertEqual(evidence["status"], "mismatch")
+        self.assertEqual(evidence["representedPairCount"], 2)
+        self.assertFalse(evidence["additiveCheck"]["applied"])
+
+        run_id = create_run(
+            "root", "top author",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        update_run(
+            run_id, status="executed",
+            candidate={"rows": [], "lineage": [], "metricReconciliation": evidence},
+        )
+        with self.assertRaisesRegex(ValueError, "disagree with lineage"):
+            submit_evaluation(run_id, "accept", [], None, "evaluator")
+
+    def test_ranked_truncated_result_is_not_treated_as_partition(self):
+        plan = assemble_operations(
+            {
+                "dimensions": [{"field": "research_field"}],
+                "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
+                "sort": [{"by": "work_count", "direction": "desc"}],
+                "limit": 1,
+            },
+            scope={"kind": "works", "artifact_id": None},
+            linked_selection=None,
+            run_kind="root",
+        )
+        evidence = reconcile_metric_evidence(
+            plan,
+            [{"research_field": "F1", "research_field_label": "Field 1", "work_count": 2}],
+            [("F1", "W1"), ("F1", "W2")],
+        )
+        self.assertEqual(evidence["status"], "passed")
+        self.assertEqual(evidence["groupSemantics"], "non_partition_or_subset")
+        self.assertFalse(evidence["additiveCheck"]["applied"])
+
     def test_single_ranked_author_population_is_work_level_and_has_lineage(self):
         plan = assemble_operations(
             {
@@ -227,8 +379,14 @@ class HarnessTest(unittest.TestCase):
                 "dimensions": [{"field": "author"}],
                 "metrics": [{"measure": "work_count", "aggregation": "count_distinct"}],
                 "filters": [
-                    {"field": "research_field", "operator": "eq", "value": "Computer Science"},
-                    {"field": "authorship.is_fsu_affiliated", "operator": "eq", "value": True},
+                    {
+                        "field": "research_field", "operator": "eq",
+                        "value": "Computer Science", "question_evidence": "in Computer Science",
+                    },
+                    {
+                        "field": "authorship.is_fsu_affiliated", "operator": "eq",
+                        "value": True, "question_evidence": "FSU authors",
+                    },
                 ],
                 "sort": [{"by": "work_count", "direction": "desc"}],
                 "limit": 10,
@@ -289,6 +447,7 @@ class HarnessTest(unittest.TestCase):
                     {
                         "field": "research_field", "operator": "eq",
                         "value": "fields/17", "source": "relationship",
+                        "question_evidence": "within Computer Science",
                     }
                 ],
             },
@@ -303,6 +462,98 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(replaced.predicates, plan.predicates)
         self.assertEqual(replaced.linked_selection, {"startYear": 2024, "endYear": 2025})
 
+    def test_selected_scatter_does_not_freeze_linked_years_as_predicate(self):
+        operations = {
+            "dimensions": [
+                {"field": "publication"}, {"field": "publication_year"}
+            ],
+            "metrics": [{"measure": "citation", "aggregation": "raw"}],
+            "chart": "scatter",
+        }
+        plan = assemble_operations(
+            operations,
+            scope={"kind": "root_membership", "artifact_id": "root-1"},
+            linked_selection={"startYear": 2020, "endYear": 2023},
+            run_kind="child",
+        )
+        self.assertEqual(plan.predicates, ())
+        replaced = canonical_plan_from_dict(
+            {**plan.to_dict(), "linkedSelection": {"startYear": 2024, "endYear": 2025}},
+            trusted_scope_id="root-1",
+        )
+        compiled = compile_plan(replaced)
+        self.assertEqual(replaced.predicates, ())
+        self.assertIn(2024, compiled.parameters)
+        self.assertIn(2025, compiled.parameters)
+        self.assertNotIn(2020, compiled.parameters)
+        self.assertNotIn(2023, compiled.parameters)
+
+    def test_explicit_question_year_constraint_survives_replacement_selection(self):
+        plan = assemble_operations(
+            {
+                "dimensions": [
+                    {"field": "publication"}, {"field": "publication_year"}
+                ],
+                "metrics": [{"measure": "citation", "aggregation": "raw"}],
+                "filters": [
+                    {
+                        "field": "publication_year", "operator": "between",
+                        "value": [2020, 2023],
+                        "question_evidence": "from 2020 through 2023",
+                    }
+                ],
+                "chart": "scatter",
+            },
+            scope={"kind": "root_membership", "artifact_id": "root-1"},
+            linked_selection={"startYear": 2020, "endYear": 2023},
+            run_kind="child",
+        )
+        replaced = canonical_plan_from_dict(
+            {**plan.to_dict(), "linkedSelection": {"startYear": 2024, "endYear": 2025}},
+            trusted_scope_id="root-1",
+        )
+        compiled = compile_plan(replaced)
+        self.assertEqual(replaced.predicates[0].value, [2020, 2023])
+        self.assertEqual(
+            replaced.predicates[0].question_evidence, "from 2020 through 2023"
+        )
+        self.assertEqual(compiled.parameters[-4:], [2020, 2023, 2024, 2025])
+
+    def test_child_filters_require_question_provenance_but_selections_do_not(self):
+        base = {
+            "dimensions": [
+                {"field": "publication"}, {"field": "publication_year"}
+            ],
+            "metrics": [{"measure": "citation", "aggregation": "raw"}],
+            "chart": "scatter",
+        }
+        for selection in (
+            {"minCitations": 1, "maxCitations": 10},
+            {"categoryKeys": ["open"]},
+            None,
+        ):
+            plan = assemble_operations(
+                base,
+                scope={"kind": "root_membership", "artifact_id": "root-1"},
+                linked_selection=selection,
+                run_kind="child",
+            )
+            self.assertEqual(plan.predicates, ())
+            self.assertEqual(plan.linked_selection, selection)
+
+        with self.assertRaisesRegex(ValueError, "question_evidence"):
+            assemble_operations(
+                {
+                    **base,
+                    "filters": [
+                        {"field": "cited_by_count", "operator": "gte", "value": 5}
+                    ],
+                },
+                scope={"kind": "root_membership", "artifact_id": "root-1"},
+                linked_selection={"minCitations": 5, "maxCitations": 20},
+                run_kind="child",
+            )
+
     def test_compact_child_cannot_override_scope_or_selection(self):
         run_id = create_run(
             "child", "publications per year",
@@ -311,7 +562,9 @@ class HarnessTest(unittest.TestCase):
                 "linkedSelection": {"startYear": 2022, "endYear": 2023},
             },
         )
-        submit_operations(run_id, annual_operations(), "planner")
+        operations = annual_operations()
+        operations["filters"] = []
+        submit_operations(run_id, operations, "planner")
         draft = get_run(run_id)["draft"]
         self.assertEqual(draft["scope"], {"kind": "root_membership", "artifact_id": "root-1"})
         self.assertEqual(draft["linkedSelection"], {"startYear": 2022, "endYear": 2023})
@@ -411,6 +664,28 @@ class HarnessTest(unittest.TestCase):
         self.assertIn("canvas_executor_execute", allowed)
         self.assertIn("chartReviewNeeded", executor["system"])
         self.assertNotIn("After it succeeds, delegate", executor["system"])
+
+    def test_selected_ask_contract_keeps_server_owned_selection(self):
+        config = json.loads(
+            (Path(__file__).resolve().parents[2] / "opencode.jsonc").read_text(encoding="utf-8")
+        )
+        planner = config["agents"]["canvas-planner"]["system"]
+        evaluator = config["agents"]["canvas-evaluator"]["system"]
+        self.assertIn("authoritative current scope", planner)
+        self.assertIn("even when the question does not repeat", planner)
+        self.assertIn("effectiveScopeCount may therefore be smaller", evaluator)
+        self.assertIn("Never demand that Planner remove", evaluator)
+
+        run_id = create_run(
+            "child", "Which 4 research fields have the most publications?",
+            {
+                "scope": {"kind": "root_membership", "artifact_id": "root-1"},
+                "linkedSelection": {"startYear": 2020, "endYear": 2021},
+            },
+        )
+        task = planning_task(run_id)
+        self.assertEqual(task["linkedSelection"], {"startYear": 2020, "endYear": 2021})
+        self.assertIn("authoritative current scope", task["constraintSemantics"]["linkedSelection"])
 
     def test_chart_refinement_reuses_unchanged_candidate(self):
         run_id = create_run(

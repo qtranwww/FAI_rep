@@ -94,9 +94,16 @@ def catalog() -> Dict[str, Any]:
         "relationships": {"type": "array", "items": "catalog relationship IDs"},
         "predicates": {
             "type": "array", "maxItems": 8,
-            "itemKeys": ["field", "operator", "value", "source"],
+            "itemKeys": ["field", "operator", "value", "source", "question_evidence"],
+            "semantics": (
+                "Only independently requested question constraints. Root membership and "
+                "linkedSelection are server-owned and must never be copied here."
+            ),
         },
-        "linkedSelection": "Server-owned. Use context.linkedSelection exactly.",
+        "linkedSelection": (
+            "Server-owned mutable visual selection. It is interpreted as current scope but is "
+            "not a fixed question predicate and is replaced by deterministic Filtering."
+        ),
         "having": {
             "type": "array", "maxItems": 4,
             "itemKeys": ["measure_alias", "operator", "value"],
@@ -130,6 +137,21 @@ def planning_task(run_id: str) -> Dict[str, Any]:
         "linkedSelection": run["context"].get("linkedSelection"),
         "datasetAvailability": run["context"].get("datasetAvailability"),
         "root": run["context"].get("root"),
+        "constraintSemantics": {
+            "rootMembership": (
+                "Immutable server-owned membership; never duplicate its bounds or categories as filters."
+            ),
+            "linkedSelection": (
+                "Mutable server-owned visual selection and authoritative current scope for a selected "
+                "Ask. Apply it even when the question does not repeat its year, citation, or category "
+                "values. Never copy those values into filters or ask the Planner to remove them; only "
+                "deterministic Filtering can replace linkedSelection."
+            ),
+            "fixedFilters": (
+                "Only constraints independently requested by the question or a meaningful resolved "
+                "question reference. Every Child filter requires concise question_evidence."
+            ),
+        },
         "capabilities": {
             "fields": capabilities["fields"],
             "measures": capabilities["measures"],
@@ -137,6 +159,7 @@ def planning_task(run_id: str) -> Dict[str, Any]:
             "operators": capabilities["operators"],
             "chartTypes": capabilities["chartTypes"],
             "specializedOperations": capabilities["specializedOperations"],
+            "countEvidenceSemantics": capabilities["countEvidenceSemantics"],
             "blocked": capabilities["blocked"],
         },
     }
@@ -154,7 +177,7 @@ def planning_task(run_id: str) -> Dict[str, Any]:
                 for key in (
                     "rowCount", "resultFields", "effectiveScopeCount",
                     "contributingWorkCount", "scopeContained", "lineageValidated",
-                    "planRef",
+                    "metricReconciliation", "planRef",
                 )
             },
             "issues": evaluation.get("issues", []),
@@ -323,6 +346,7 @@ def execute_draft(run_id: str, actor: str) -> Dict[str, Any]:
         "contributingWorkCount": evidence["contributingWorkCount"],
         "scopeContained": evidence["scopeContained"],
         "lineageValidated": evidence["lineageValidated"],
+        "metricReconciliation": evidence.get("metricReconciliation"),
         "sql": evidence["sql"],
         "parameters": evidence["parameters"],
         "elapsedMs": evidence["elapsedMs"],
@@ -343,7 +367,7 @@ def execute_draft(run_id: str, actor: str) -> Dict[str, Any]:
         for key in (
             "rowCount", "resultFields", "effectiveScopeCount",
             "contributingWorkCount", "scopeContained", "lineageValidated",
-            "elapsedMs",
+            "metricReconciliation", "elapsedMs",
         )
     }
     summary["sampleRows"] = candidate["rows"][:12]
@@ -426,6 +450,11 @@ def submit_evaluation(
         raise ValueError("No candidate exists to evaluate")
     if run["status"] not in {"executed", "visualized"}:
         raise ValueError("Only an executed candidate can be evaluated")
+    reconciliation = run["candidate"].get("metricReconciliation") or {}
+    if decision == "accept" and reconciliation.get("status") == "mismatch":
+        raise ValueError(
+            "Cannot accept a candidate whose per-mark distinct-work counts disagree with lineage"
+        )
     if decision == "revise":
         revision_count = sum(
             1 for event in get_events(run_id)

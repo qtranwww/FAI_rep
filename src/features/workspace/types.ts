@@ -102,7 +102,6 @@ export interface AnalysisDiagnostics {
   contributingWorkCount?: number
   sql: string
   parameters: Array<string | number | null>
-  agentInvocations?: number
   agentDelegations?: number
   toolCallCount?: number
   harnessElapsedMs?: number
@@ -213,7 +212,8 @@ export interface FilterAnalysisResponse {
     childCount: number
     analysisQueryCount: number
     elapsedMs: number
-    agentInvocations: number
+    agentDelegations: number
+    toolCallCount: number
   }
   message?: string
 }

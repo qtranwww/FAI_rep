@@ -5,6 +5,7 @@ the OpenCode harness; explicit Filtering reuses stored canonical plans here.
 """
 
 import json
+from collections import defaultdict
 from time import perf_counter
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +19,109 @@ from .analytics_compiler import (
 from .canonical_plan import CanonicalPlan, canonical_plan_from_dict
 from .canonical_presentation import describe_plan
 from .db import connect, read_database_config
+
+
+def reconcile_metric_evidence(
+    plan: CanonicalPlan,
+    rows: List[Dict[str, Any]],
+    lineage: List[tuple[str, str]],
+) -> Dict[str, Any]:
+    """Reconcile displayed distinct-work metrics with one set-based lineage result."""
+    count_measures = [
+        measure for measure in plan.measures
+        if measure.measure == "work_count" and measure.aggregation == "count_distinct"
+    ]
+    if not count_measures:
+        return {
+            "status": "not_applicable",
+            "reason": "No COUNT(DISTINCT work_id) result metric is present.",
+        }
+
+    memberships: Dict[str, set[str]] = defaultdict(set)
+    for mark_key, work_id in lineage:
+        memberships[mark_key].add(work_id)
+
+    per_mark: List[Dict[str, Any]] = []
+    mismatches: List[Dict[str, Any]] = []
+    for row in rows:
+        mark_key = row_mark_key(plan, row)
+        lineage_count = len(memberships.get(mark_key, set()))
+        for measure in count_measures:
+            reported = int(row[measure.alias])
+            item = {
+                "markKey": mark_key,
+                "metric": measure.alias,
+                "reportedDistinctWorkCount": reported,
+                "lineageDistinctWorkCount": lineage_count,
+                "matches": reported == lineage_count,
+            }
+            if len(per_mark) < 50:
+                per_mark.append(item)
+            if reported != lineage_count and len(mismatches) < 20:
+                mismatches.append(item)
+
+    union_count = len({work_id for _, work_id in lineage})
+    pair_count = sum(len(work_ids) for work_ids in memberships.values())
+    dimension_fields = [dimension.field for dimension in plan.dimensions]
+    overlapping = "author" in dimension_fields
+    proven_partition = (
+        len(dimension_fields) == 1
+        and dimension_fields[0] in {
+            "publication", "publication_year", "open_access_status", "citation_bin"
+        }
+        and plan.limit is None
+        and not plan.having
+    )
+    additive_check: Dict[str, Any]
+    if overlapping:
+        additive_check = {
+            "applied": False,
+            "reason": (
+                "Author groups overlap under coauthorship. The pair count is author-work pairs, "
+                "not unique publications."
+            ),
+        }
+    elif proven_partition:
+        additive_check = {
+            "applied": True,
+            "reportedTotal": sum(int(row[count_measures[0].alias]) for row in rows),
+            "expectedUnionCount": union_count,
+        }
+        additive_check["matches"] = (
+            additive_check["reportedTotal"] == additive_check["expectedUnionCount"]
+        )
+        if not additive_check["matches"]:
+            mismatches.append({"kind": "partition_total", **additive_check})
+    else:
+        additive_check = {
+            "applied": False,
+            "reason": (
+                "The displayed groups are not proven mutually exclusive and exhaustive; "
+                "ranked, truncated, filtered, or relational groups are not treated as partitions."
+            ),
+        }
+
+    return {
+        "status": "mismatch" if mismatches else "passed",
+        "basis": "Result COUNT(DISTINCT work_id) versus set-based candidate lineage",
+        "groupSemantics": (
+            "overlapping_author_work_groups" if overlapping
+            else "proven_partition" if proven_partition
+            else "non_partition_or_subset"
+        ),
+        "effectiveScopeMeaning": "Distinct input works after fixed predicates and linked selection.",
+        "contributingUnionMeaning": "Distinct union of represented contributing work IDs.",
+        "pairCountMeaning": (
+            "Represented author-work pairs; coauthored works can occur once for each author."
+            if overlapping else "Represented mark-work memberships."
+        ),
+        "contributingWorkCount": union_count,
+        "representedPairCount": pair_count,
+        "perMark": per_mark,
+        "mismatches": mismatches,
+        "additiveCheck": additive_check,
+        "truncated": len(rows) > 50,
+    }
 
 
 def normalize_selection(selection: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -169,6 +273,7 @@ def execute_candidate(
         for item in raw_lineage
         if (key := tuple(item[dimension.alias] for dimension in plan.dimensions)) in represented
     ]
+    metric_evidence = reconcile_metric_evidence(plan, rows, lineage)
     root_count = effective_count if root_scope_count is None else root_scope_count
     return {
         "resultFields": [
@@ -181,8 +286,12 @@ def execute_candidate(
         "sql": " ".join(compiled.sql.split()),
         "parameters": compiled.parameters,
         "scopeContained": effective_count <= root_count,
-        "lineageValidated": all(key in represented_mark_keys for key, _ in lineage),
+        "lineageValidated": (
+            all(key in represented_mark_keys for key, _ in lineage)
+            and metric_evidence.get("status") != "mismatch"
+        ),
         "contributingWorkCount": len({work_id for _, work_id in lineage}),
+        "metricReconciliation": metric_evidence,
         "elapsedMs": round((perf_counter() - started_at) * 1000, 2),
         "_compiled": compiled,
         "_rows": rows,
@@ -311,6 +420,7 @@ def filter_children(root_artifact_id: str, selection: Dict[str, Any]) -> Dict[st
                         "validation": "passed", "rootScopeCount": outcome["rootScopeCount"],
                         "effectiveScopeCount": outcome["effectiveScopeCount"],
                         "contributingWorkCount": contributing_count,
+                        "metricReconciliation": outcome["metricReconciliation"],
                         "sql": outcome["sql"], "parameters": outcome["parameters"],
                         "agentDelegations": 0, "toolCallCount": 0,
                         "analysisQueryCount": 3,
@@ -326,5 +436,13 @@ def filter_children(root_artifact_id: str, selection: Dict[str, Any]) -> Dict[st
             "elapsedMs": round((perf_counter() - started_at) * 1000, 2),
             "agentDelegations": 0, "toolCallCount": 0,
         },
-        **({"message": "No child analyses to filter."} if not updates else {}),
+        **(
+            {
+                "message": (
+                    "No child analyses to filter; agent delegations: 0; "
+                    "harness tool calls: 0."
+                )
+            }
+            if not updates else {}
+        ),
     }

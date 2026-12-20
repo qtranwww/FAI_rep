@@ -76,6 +76,12 @@ FILTER = _object(
         },
         "value": {},
         "source": {"type": "string", "enum": ["fixed", "relationship"]},
+        "question_evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "description": "Short phrase or resolved reference from the user's question that independently requests this constraint. Never cite Root scope or linkedSelection.",
+        },
     },
     ["field", "operator", "value"],
 )
@@ -144,7 +150,7 @@ TOOLS = [
     },
     {
         "name": "planner_submit_operations",
-        "description": "Submit analytical operations. Top N results use dimension + metric + sort + limit. derived_population selects one author's works for a downstream work-level analysis and must not be used for ordinary ranking. The backend supplies mechanical Canonical Plan internals.",
+        "description": "Submit analytical operations. Child filters are only independent question constraints and require question_evidence; never copy Root scope or linkedSelection into filters. Top N results use dimension + metric + sort + limit. derived_population selects one author's works for a downstream work-level analysis and must not be used for ordinary ranking. The backend supplies mechanical Canonical Plan internals.",
         "inputSchema": _object(
             {"run_id": RUN_ID, "operations": OPERATIONS}, ["run_id", "operations"]
         ),

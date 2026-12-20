@@ -333,7 +333,7 @@ const workspaceSlice = createSlice({
           state,
           'success',
           action.payload.message ??
-            `Filtered ${diagnostics.childCount} child analyses in ${diagnostics.elapsedMs} ms; agent invocations: ${diagnostics.agentInvocations}.`,
+            `Filtered ${diagnostics.childCount} child analyses in ${diagnostics.elapsedMs} ms; agent delegations: ${diagnostics.agentDelegations}; harness tool calls: ${diagnostics.toolCallCount}.`,
         )
       })
       .addCase(applyFiltering.rejected, (state, action) => {

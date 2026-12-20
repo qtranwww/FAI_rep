@@ -46,6 +46,7 @@ def preview_canonical_analysis(
             "validation": "passed",
             "sql": " ".join(compiled.sql.split()),
             "parameters": compiled.parameters,
-            "agentInvocations": 0,
+            "agentDelegations": 0,
+            "toolCallCount": 0,
         },
     }
