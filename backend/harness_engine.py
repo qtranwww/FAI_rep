@@ -568,30 +568,30 @@ def finalize_run(run_id: str, actor: str) -> Dict[str, Any]:
             "artifactId": claim["artifact"]["artifactId"], "reused": True,
         }
     token = claim["token"]
-    run = get_run(run_id)
-    plan = canonical_plan_from_dict(
-        run["draft"], trusted_scope_id=run["context"]["scope"].get("artifact_id")
-    )
-    candidate = run["candidate"]
-    rows = candidate["rows"]
-    if not rows:
-        raise ValueError("The accepted analysis returned no rows")
-    compiled = compile_plan(plan)
-    events = get_events(run_id)
-    revision_events = [
-        event for event in events
-        if event["action"] == "submit_operations"
-        and event["ok"]
-        and event["detail"].get("revisionChanges")
-    ]
-    artifact_id = token
-    parent_id = run["context"]["scope"].get("artifact_id")
-    kind = run["kind"]
-    intent = {"source": "tool-driven-agent-harness", "question": run["question"]}
-    stored = stored_plan(plan, run["question"], intent, rows)
-    provenance = None
-    persistence_started_at = perf_counter()
     try:
+        run = get_run(run_id)
+        plan = canonical_plan_from_dict(
+            run["draft"], trusted_scope_id=run["context"]["scope"].get("artifact_id")
+        )
+        candidate = run["candidate"]
+        rows = candidate["rows"]
+        if not rows:
+            raise ValueError("The accepted analysis returned no rows")
+        compiled = compile_plan(plan)
+        events = get_events(run_id)
+        revision_events = [
+            event for event in events
+            if event["action"] == "submit_operations"
+            and event["ok"]
+            and event["detail"].get("revisionChanges")
+        ]
+        artifact_id = token
+        parent_id = run["context"]["scope"].get("artifact_id")
+        kind = run["kind"]
+        intent = {"source": "tool-driven-agent-harness", "question": run["question"]}
+        stored = stored_plan(plan, run["question"], intent, rows)
+        provenance = None
+        persistence_started_at = perf_counter()
         with connect(read_database_config()) as connection:
             cursor = connection.cursor(dictionary=True)
             if kind == "root":

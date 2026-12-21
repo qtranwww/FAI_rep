@@ -1081,6 +1081,31 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(get_run_summary(run_id)["status"], "execution_failed")
 
     @patch("backend.harness_engine.execute_candidate")
+    def test_empty_accepted_candidate_does_not_leave_run_finalizing(
+        self, execute_candidate
+    ):
+        execute_candidate.return_value = {
+            "_rows": [], "_lineage": [], "resultFields": [],
+            "rowCount": 0, "effectiveScopeCount": 0, "rootScopeCount": 0,
+            "contributingWorkCount": 0, "scopeContained": True,
+            "lineageValidated": True, "metricReconciliation": None,
+            "sql": "SELECT", "parameters": [], "elapsedMs": 1.0,
+        }
+        run_id = create_run(
+            "root", "annual",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        execute_draft(run_id, "executor")
+        evidence_ref = inspect_candidate(run_id, "evaluator")["evidenceRef"]
+        submit_evaluation(
+            run_id, "accept", [], None, "evaluator", evidence_ref
+        )
+        with self.assertRaisesRegex(ValueError, "returned no rows"):
+            finalize_run(run_id, "stage-driver")
+        self.assertEqual(get_run_summary(run_id)["status"], "evaluation_accept")
+
+    @patch("backend.harness_engine.execute_candidate")
     def test_stage_driver_orders_roles_by_authoritative_state(self, execute_candidate):
         execute_candidate.return_value = {
             "_rows": [{"publication_year": 2020, "work_count": 1}],
