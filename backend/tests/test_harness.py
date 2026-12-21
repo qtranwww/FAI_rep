@@ -13,6 +13,7 @@ from mysql.connector import Error as MySQLError
 from backend.agent_runtime import (
     AgentRuntimeError,
     StageExecution,
+    UnsupportedQuestionError,
     _invoke_stage,
     run_harness,
 )
@@ -47,6 +48,7 @@ from backend.harness_store import (
     get_events,
     get_run,
     get_run_summary,
+    record_event,
     update_run,
 )
 from backend.operation_plan import assemble_operations
@@ -1065,6 +1067,53 @@ class HarnessTest(unittest.TestCase):
                 run_harness(run_id, database_password="secret")
         self.assertEqual([call.args[1] for call in invoke.call_args_list], ["canvas-planner"])
         self.assertEqual(get_run_summary(run_id)["status"], "created")
+        failed = [event for event in get_events(run_id) if event["action"] == "stage_failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["detail"]["stageText"], "started")
+
+    def test_stage_driver_reports_unsupported_planner_question(self):
+        run_id = create_run(
+            "root", "international collaboration",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        unsupported = StageExecution(
+            "canvas-planner", "planner-unsupported", 1.0, 1, (),
+            "UNSUPPORTED: country or international institution data",
+        )
+        with patch("backend.agent_runtime.shutil.which", return_value="opencode"), patch(
+            "backend.agent_runtime._invoke_stage", return_value=unsupported
+        ):
+            with self.assertRaisesRegex(
+                UnsupportedQuestionError,
+                "Not supported yet: country or international institution data",
+            ):
+                run_harness(run_id, database_password="secret")
+        failed = [event for event in get_events(run_id) if event["action"] == "stage_failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("Not supported yet", failed[0]["detail"]["message"])
+
+    def test_stage_driver_reports_last_failed_planner_submission(self):
+        run_id = create_run(
+            "root", "invalid plan",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        record_event(
+            run_id, "planner", "submit_operations", False,
+            {"message": "Unsupported metric"},
+        )
+        unchanged = StageExecution(
+            "canvas-planner", "planner-invalid", 1.0, 1, (), "could not repair"
+        )
+        with patch("backend.agent_runtime.shutil.which", return_value="opencode"), patch(
+            "backend.agent_runtime._invoke_stage", return_value=unchanged
+        ):
+            with self.assertRaises(AgentRuntimeError) as raised:
+                run_harness(run_id, database_password="secret")
+        self.assertEqual(
+            raised.exception.details["lastSubmitOperationsError"],
+            "Unsupported metric",
+        )
+        self.assertEqual(raised.exception.details["stageText"], "could not repair")
 
     def test_stage_driver_stops_on_execution_failure(self):
         run_id = create_run(
@@ -1252,6 +1301,21 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(response.headers["X-Accel-Buffering"], "no")
         self.assertLess(body.index("event: progress"), body.index("event: result"))
         self.assertIn('"artifactId":"artifact-stream"', body)
+
+    @patch("backend.app._run_and_result")
+    @patch("backend.app.start_run", return_value="run-unsupported")
+    def test_root_stream_preserves_unsupported_message(self, _start_run, run_result):
+        run_result.side_effect = UnsupportedQuestionError(
+            "Not supported yet: country data"
+        )
+        client = create_app().test_client()
+        response = client.post(
+            "/api/analyses/root/stream", json={"prompt": "international share"}
+        )
+        body = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("event: error", body)
+        self.assertIn("Not supported yet: country data", body)
 
     def test_mcp_writer_round_trips_unicode_on_utf8_and_cp1252(self):
         value = {

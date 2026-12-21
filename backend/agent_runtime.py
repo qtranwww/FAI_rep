@@ -18,6 +18,10 @@ class AgentRuntimeError(RuntimeError):
         self.details = details or {}
 
 
+class UnsupportedQuestionError(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class StageExecution:
     agent: str
@@ -179,7 +183,7 @@ def run_harness(
         raise AgentRuntimeError("OpenCode is not installed or is not on PATH")
 
     from .harness_engine import finalize_run
-    from .harness_store import get_run_summary, record_event
+    from .harness_store import get_events, get_run_summary, record_event
 
     started_at = perf_counter()
     stages: List[StageExecution] = []
@@ -268,13 +272,47 @@ def run_harness(
         if after == before and not (
             agent == "canvas-visualizer" and before in {"executed", "visualized"}
         ):
-            raise AgentRuntimeError(
-                f"OpenCode stage {agent} completed without advancing authoritative state",
-                details={
+            unsupported_reason = None
+            if agent == "canvas-planner":
+                for line in stage.text.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("UNSUPPORTED:"):
+                        unsupported_reason = stripped.removeprefix("UNSUPPORTED:").strip()
+                        break
+
+            if unsupported_reason:
+                error: Exception = UnsupportedQuestionError(
+                    f"Not supported yet: {unsupported_reason}"
+                )
+                details = {
+                    "agent": agent, "beforeStatus": before,
+                    "status": after, "sessionId": stage.session_id,
+                    "message": str(error),
+                }
+            else:
+                details = {
                     "runId": run_id, "status": after,
                     "sessionId": stage.session_id,
-                },
+                    "stageText": stage.text[:500],
+                }
+                for event in reversed(get_events(run_id)):
+                    if event["action"] == "submit_operations" and not event["ok"]:
+                        message = event["detail"].get("message")
+                        if message:
+                            details["lastSubmitOperationsError"] = message
+                        break
+                error = AgentRuntimeError(
+                    f"OpenCode stage {agent} completed without advancing authoritative state",
+                    details=details,
+                )
+                details = {
+                    "agent": agent, "beforeStatus": before,
+                    "message": str(error), **details,
+                }
+            record_event(
+                run_id, "stage-driver", "stage_failed", False, details
             )
+            raise error
         _report_progress(
             on_progress,
             {
