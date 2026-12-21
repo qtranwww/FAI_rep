@@ -1,7 +1,9 @@
 import json
 from datetime import datetime
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Any, Dict, Optional
+
+import mysql.connector
 
 from .analytics_compiler import compile_plan, result_contract
 from .canonical_plan import canonical_plan_from_dict
@@ -43,6 +45,7 @@ from .operation_plan import (
 
 
 MAX_INVALID_PLANNER_ATTEMPTS = 3
+TRANSIENT_MYSQL_ERRNOS = {1205, 1213, 2003, 2006, 2013}
 
 
 def start_run(
@@ -362,7 +365,14 @@ def execute_draft(run_id: str, actor: str) -> Dict[str, Any]:
     if run["kind"] == "child":
         root_count = int(run["context"]["datasetAvailability"]["work_count"])
     try:
-        evidence = execute_candidate(plan, root_count)
+        for attempt in range(3):
+            try:
+                evidence = execute_candidate(plan, root_count)
+                break
+            except mysql.connector.Error as error:
+                if error.errno not in TRANSIENT_MYSQL_ERRNOS or attempt == 2:
+                    raise
+                sleep(0.5 * (2 ** attempt))
     except Exception as error:
         fail_execution(run_id, token, str(error))
         record_event(

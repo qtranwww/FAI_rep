@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from mysql.connector import Error as MySQLError
+
 from backend.agent_runtime import (
     AgentRuntimeError,
     StageExecution,
@@ -1104,6 +1106,49 @@ class HarnessTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "returned no rows"):
             finalize_run(run_id, "stage-driver")
         self.assertEqual(get_run_summary(run_id)["status"], "evaluation_accept")
+
+    @patch("backend.harness_engine.sleep")
+    @patch("backend.harness_engine.execute_candidate")
+    def test_transient_mysql_execution_error_is_retried(
+        self, execute_candidate, sleep
+    ):
+        evidence = {
+            "_rows": [{"publication_year": 2020, "work_count": 1}],
+            "_lineage": [("2020", "W1")], "resultFields": [],
+            "rowCount": 1, "effectiveScopeCount": 1, "rootScopeCount": 1,
+            "contributingWorkCount": 1, "scopeContained": True,
+            "lineageValidated": True, "metricReconciliation": None,
+            "sql": "SELECT", "parameters": [], "elapsedMs": 1.0,
+        }
+        execute_candidate.side_effect = [
+            MySQLError(msg="connection lost", errno=2013), evidence,
+        ]
+        run_id = create_run(
+            "root", "annual",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        execute_draft(run_id, "executor")
+        self.assertEqual(get_run_summary(run_id)["status"], "executed")
+        self.assertEqual(execute_candidate.call_count, 2)
+        sleep.assert_called_once_with(0.5)
+
+    @patch("backend.harness_engine.sleep")
+    @patch("backend.harness_engine.execute_candidate")
+    def test_non_transient_mysql_execution_error_is_not_retried(
+        self, execute_candidate, sleep
+    ):
+        execute_candidate.side_effect = MySQLError(msg="bad query", errno=1064)
+        run_id = create_run(
+            "root", "annual",
+            {"scope": {"kind": "works", "artifact_id": None}, "linkedSelection": None},
+        )
+        submit_operations(run_id, annual_operations(), "planner")
+        with self.assertRaises(MySQLError):
+            execute_draft(run_id, "executor")
+        self.assertEqual(get_run_summary(run_id)["status"], "execution_failed")
+        execute_candidate.assert_called_once()
+        sleep.assert_not_called()
 
     @patch("backend.harness_engine.execute_candidate")
     def test_stage_driver_orders_roles_by_authoritative_state(self, execute_candidate):
