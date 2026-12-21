@@ -17,7 +17,11 @@ from .analytics_compiler import (
     result_contract,
     row_mark_key,
 )
-from .canonical_plan import CanonicalPlan, canonical_plan_from_dict
+from .canonical_plan import (
+    CanonicalPlan,
+    PlanValidationError,
+    canonical_plan_from_dict,
+)
 from .canonical_presentation import describe_plan
 from .db import connect, read_database_config
 
@@ -422,6 +426,7 @@ def filter_children(root_artifact_id: str, selection: Dict[str, Any]) -> Dict[st
     if normalized is None:
         raise ValueError("Filtering requires an explicit selection")
     updates: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
     with connect(read_database_config()) as connection:
         cursor = connection.cursor(dictionary=True)
         cursor.execute(
@@ -438,13 +443,27 @@ def filter_children(root_artifact_id: str, selection: Dict[str, Any]) -> Dict[st
             canonical = stored.get("canonicalPlan")
             if not isinstance(canonical, dict):
                 raise ValueError("A Child artifact has no canonical plan")
-            plan = canonical_plan_from_dict(
-                {**canonical, "linkedSelection": normalized},
-                trusted_scope_id=root_artifact_id,
-            )
-            outcome = execute_candidate(
-                plan, int(context["datasetAvailability"]["work_count"])
-            )
+            try:
+                plan = canonical_plan_from_dict(
+                    {**canonical, "linkedSelection": normalized},
+                    trusted_scope_id=root_artifact_id,
+                )
+                outcome = execute_candidate(
+                    plan, int(context["datasetAvailability"]["work_count"])
+                )
+            except PlanValidationError as error:
+                skipped.append(
+                    {
+                        "artifactId": child["id"],
+                        "nodeId": child["node_id"],
+                        "reason": str(error),
+                    }
+                )
+                continue
+            if outcome["metricReconciliation"].get("status") == "mismatch":
+                raise ValueError(
+                    f"Filtering produced mismatched metrics for {child['node_id']}"
+                )
             cursor.execute("DELETE FROM artifact_mark_membership WHERE artifact_id = %s", [child["id"]])
             contributing_count = insert_lineage(cursor, child["id"], outcome["_lineage"])
             updated_plan = {**stored, "canonicalPlan": plan.to_dict(), "linkedSelection": normalized}
@@ -475,9 +494,10 @@ def filter_children(root_artifact_id: str, selection: Dict[str, Any]) -> Dict[st
         connection.commit()
         cursor.close()
     return {
-        "selection": normalized, "children": updates,
+        "selection": normalized, "children": updates, "skipped": skipped,
         "diagnostics": {
             "childCount": len(updates), "analysisQueryCount": len(updates) * 3,
+            "skippedCount": len(skipped),
             "elapsedMs": round((perf_counter() - started_at) * 1000, 2),
             "agentDelegations": 0, "toolCallCount": 0,
         },
@@ -488,6 +508,6 @@ def filter_children(root_artifact_id: str, selection: Dict[str, Any]) -> Dict[st
                     "harness tool calls: 0."
                 )
             }
-            if not updates else {}
+            if not updates and not skipped else {}
         ),
     }

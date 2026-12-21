@@ -20,7 +20,7 @@ from backend.agent_runtime import (
 from backend.app import create_app
 from backend.analytics_compiler import compile_lineage_query, compile_plan
 from backend.canvas_mcp_server import TOOLS, _error, _result
-from backend.canonical_plan import canonical_plan_from_dict
+from backend.canonical_plan import PlanValidationError, canonical_plan_from_dict
 from backend.artifact_engine import (
     delete_child_artifact,
     filter_children,
@@ -1448,6 +1448,140 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(result["children"], [])
         self.assertEqual(result["diagnostics"]["childCount"], 0)
         execute_candidate.assert_not_called()
+
+    def test_growth_selection_keeps_hidden_baseline_year(self):
+        payload = annual_plan()
+        payload["measures"] = [
+            {
+                "measure": "publication_growth",
+                "aggregation": "growth",
+                "alias": "growth",
+            }
+        ]
+        payload["visualization"]["encodings"]["y"] = "growth"
+        payload["linkedSelection"] = {"startYear": 2022, "endYear": 2023}
+        compiled = compile_plan(canonical_plan_from_dict(payload))
+        normalized_sql = " ".join(compiled.sql.split())
+        self.assertIn("LAG(work_count)", normalized_sql)
+        self.assertIn("SELECT * FROM computed WHERE year >= %s", normalized_sql)
+        self.assertEqual(compiled.parameters[-3:], [2021, 2023, 2022])
+
+    @patch("backend.artifact_engine.execute_candidate")
+    @patch("backend.artifact_engine.canonical_plan_from_dict")
+    @patch("backend.artifact_engine.read_database_config", return_value=object())
+    @patch("backend.artifact_engine.root_context")
+    @patch("backend.artifact_engine.connect")
+    def test_filtering_blocks_metric_mismatch_before_mutation(
+        self, connect, root_context, _config, build_plan, execute_candidate
+    ):
+        root_context.return_value = {
+            "linkedSelection": {"startYear": 2022, "endYear": 2023},
+            "datasetAvailability": {"work_count": 10},
+        }
+        build_plan.return_value = object()
+        execute_candidate.return_value = {
+            "metricReconciliation": {"status": "mismatch"}
+        }
+        statements = []
+
+        class Cursor:
+            def execute(self, sql, parameters):
+                statements.append((" ".join(sql.split()), parameters))
+            def fetchall(self):
+                return [{
+                    "id": "artifact-2", "node_id": "BM2",
+                    "plan_json": {"canonicalPlan": {"planVersion": 2}},
+                }]
+            def close(self): pass
+
+        class Connection:
+            committed = False
+            def cursor(self, **_kwargs): return Cursor()
+            def commit(self): self.committed = True
+            def __enter__(self): return self
+            def __exit__(self, *_args): pass
+
+        connection = Connection()
+        connect.return_value = connection
+        with self.assertRaisesRegex(ValueError, "mismatched metrics for BM2"):
+            filter_children("root-1", {"startYear": 2022, "endYear": 2023})
+        self.assertFalse(connection.committed)
+        self.assertFalse(any(
+            statement.startswith("DELETE FROM artifact_mark_membership")
+            for statement, _ in statements
+        ))
+
+    @patch("backend.artifact_engine.result_contract", return_value={"rows": []})
+    @patch("backend.artifact_engine.compatibility_data", return_value=[])
+    @patch(
+        "backend.artifact_engine.describe_plan",
+        return_value={"title": "Annual", "description": "Filtered"},
+    )
+    @patch("backend.artifact_engine.insert_lineage", return_value=1)
+    @patch("backend.artifact_engine.execute_candidate")
+    @patch("backend.artifact_engine.canonical_plan_from_dict")
+    @patch("backend.artifact_engine.read_database_config", return_value=object())
+    @patch("backend.artifact_engine.root_context")
+    @patch("backend.artifact_engine.connect")
+    def test_filtering_skips_invalid_child_and_updates_others(
+        self, connect, root_context, _config, build_plan, execute_candidate,
+        _insert_lineage, _describe_plan, _compatibility_data, _result_contract,
+    ):
+        root_context.return_value = {
+            "linkedSelection": {"startYear": 2022, "endYear": 2023},
+            "datasetAvailability": {"work_count": 10},
+        }
+
+        class Plan:
+            def to_dict(self): return {"planVersion": 2}
+
+        plan = Plan()
+        build_plan.side_effect = [PlanValidationError("empty year range"), plan]
+        execute_candidate.return_value = {
+            "_lineage": [], "_rows": [], "_compiled": object(),
+            "rootScopeCount": 10, "effectiveScopeCount": 2,
+            "metricReconciliation": {"status": "passed"},
+            "sql": "SELECT", "parameters": [],
+        }
+        statements = []
+
+        class Cursor:
+            def execute(self, sql, parameters):
+                statements.append((" ".join(sql.split()), parameters))
+            def fetchall(self):
+                return [
+                    {
+                        "id": "artifact-2", "node_id": "BM2",
+                        "plan_json": {"canonicalPlan": {"planVersion": 2}},
+                    },
+                    {
+                        "id": "artifact-3", "node_id": "BM3",
+                        "plan_json": {"canonicalPlan": {"planVersion": 2}},
+                    },
+                ]
+            def close(self): pass
+
+        class Connection:
+            committed = False
+            def cursor(self, **_kwargs): return Cursor()
+            def commit(self): self.committed = True
+            def __enter__(self): return self
+            def __exit__(self, *_args): pass
+
+        connection = Connection()
+        connect.return_value = connection
+        result = filter_children(
+            "root-1", {"startYear": 2022, "endYear": 2023}
+        )
+        self.assertEqual([child["nodeId"] for child in result["skipped"]], ["BM2"])
+        self.assertEqual([child["nodeId"] for child in result["children"]], ["BM3"])
+        self.assertNotIn("message", result)
+        self.assertTrue(connection.committed)
+        deletes = [
+            parameters for statement, parameters in statements
+            if statement.startswith("DELETE FROM artifact_mark_membership")
+        ]
+        self.assertEqual(deletes, [["artifact-3"]])
 
     @patch("backend.agent_runtime.shutil.which", return_value="opencode")
     @patch("backend.agent_runtime.subprocess.run")

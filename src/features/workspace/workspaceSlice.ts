@@ -430,7 +430,10 @@ const workspaceSlice = createSlice({
       })
       .addCase(applyFiltering.fulfilled, (state, action) => {
         state.filterStatus = 'idle'
-        if (action.payload.children.length === 0) {
+        if (
+          action.payload.children.length === 0 &&
+          action.payload.skipped.length === 0
+        ) {
           addHistory(
             state,
             'success',
@@ -459,7 +462,19 @@ const workspaceSlice = createSlice({
             result: update.result,
           }
         })
-        state.lastAppliedFilter = { ...action.payload.selection }
+        if (action.payload.children.length > 0) {
+          state.lastAppliedFilter = { ...action.payload.selection }
+        }
+        if (action.payload.skipped.length > 0) {
+          const skippedNodes = action.payload.skipped
+            .map((child) => child.nodeId)
+            .join(', ')
+          addHistory(
+            state,
+            'notice',
+            `Skipped ${skippedNodes}; they still show their previous numbers.`,
+          )
+        }
         const diagnostics = action.payload.diagnostics
         addHistory(
           state,

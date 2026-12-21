@@ -216,8 +216,14 @@ export interface FilteredChildResponse {
 export interface FilterAnalysisResponse {
   selection: AnalysisSelection
   children: FilteredChildResponse[]
+  skipped: Array<{
+    artifactId: string
+    nodeId: string
+    reason: string
+  }>
   diagnostics: {
     childCount: number
+    skippedCount: number
     analysisQueryCount: number
     elapsedMs: number
     agentDelegations: number

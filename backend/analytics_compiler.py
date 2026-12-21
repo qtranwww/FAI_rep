@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 import hashlib
@@ -250,8 +250,6 @@ def _effective_year_bounds(plan: CanonicalPlan) -> tuple[int, int]:
 
 def _compile_growth(
     plan: CanonicalPlan,
-    scope_source: str,
-    scope_parameters: List[Any],
 ) -> CompiledQuery:
     year_dimension = next(
         dimension for dimension in plan.dimensions if dimension.field == "publication_year"
@@ -261,23 +259,36 @@ def _compile_growth(
     ]
     if len(plan.measures) != 1 or len(group_dimensions) > 1:
         raise PlanValidationError("Growth supports one measure and at most one group dimension")
-    start_year, end_year = _effective_year_bounds(plan)
+    output_start_year, end_year = _effective_year_bounds(plan)
+    scope_plan = plan
+    selection = plan.linked_selection or {}
+    selection_start = selection.get("startYear")
+    if isinstance(selection_start, int) and selection_start > 2020:
+        scope_plan = replace(
+            plan,
+            linked_selection={**selection, "startYear": selection_start - 1},
+        )
+    start_year, _ = _effective_year_bounds(scope_plan)
+    scope_source, scope_parameters = _scope_sql(scope_plan)
     joins, conditions = _joins_and_conditions(plan)
     select_parameters: List[Any] = []
     where_sql = " AND " + " AND ".join(conditions) if conditions else ""
     join_sql = "\n".join(joins)
     measure_alias = plan.measures[0].alias
-    post_conditions = [
+    post_conditions = [f"{year_dimension.alias} >= %s", *[
         f"{condition.measure_alias} {OPERATOR_SQL[condition.operator]} %s"
         for condition in plan.having
-    ]
-    post_where = "WHERE " + " AND ".join(post_conditions) if post_conditions else ""
+    ]]
+    post_where = "WHERE " + " AND ".join(post_conditions)
     order_parts = [f"{item.field} {item.direction.upper()}" for item in plan.sort]
     stable = [dimension.alias for dimension in plan.dimensions if dimension.alias not in {item.field for item in plan.sort}]
     order_parts.extend(f"{alias} ASC" for alias in stable)
     order_sql = "ORDER BY " + ", ".join(order_parts)
     limit_sql = f"LIMIT {plan.limit}" if plan.limit is not None else ""
-    post_parameters = [condition.value for condition in plan.having]
+    post_parameters = [
+        output_start_year,
+        *[condition.value for condition in plan.having],
+    ]
 
     if group_dimensions:
         group = group_dimensions[0]
@@ -374,9 +385,9 @@ def _compile_growth(
 
 
 def compile_plan(plan: CanonicalPlan) -> CompiledQuery:
-    scope_source, scope_parameters = _scope_sql(plan)
     if any(measure.aggregation == "growth" for measure in plan.measures):
-        return _compile_growth(plan, scope_source, scope_parameters)
+        return _compile_growth(plan)
+    scope_source, scope_parameters = _scope_sql(plan)
 
     select_parameters: List[Any] = []
     joins, conditions = _joins_and_conditions(plan)
