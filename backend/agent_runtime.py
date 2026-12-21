@@ -4,7 +4,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 PROJECT_DIRECTORY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -156,7 +156,23 @@ def _invoke_stage(
     return trace
 
 
-def run_harness(run_id: str, *, database_password: str) -> HarnessExecution:
+def _report_progress(
+    callback: Optional[Callable[[dict], None]], payload: Dict[str, Any]
+) -> None:
+    if callback is None:
+        return
+    try:
+        callback(payload)
+    except Exception:
+        pass
+
+
+def run_harness(
+    run_id: str,
+    *,
+    database_password: str,
+    on_progress: Optional[Callable[[dict], None]] = None,
+) -> HarnessExecution:
     """Run genuine OpenCode roles in store-verified dependency order."""
     executable = shutil.which("opencode")
     if executable is None:
@@ -175,6 +191,9 @@ def run_harness(run_id: str, *, database_password: str) -> HarnessExecution:
         if status in {"finalized", "evaluation_reject"}:
             break
         if status == "evaluation_accept":
+            _report_progress(
+                on_progress, {"agent": "stage-driver", "state": "finalizing"}
+            )
             finalize_run(run_id, "stage-driver")
             continue
 
@@ -222,6 +241,7 @@ def run_harness(run_id: str, *, database_password: str) -> HarnessExecution:
             )
 
         before = status
+        _report_progress(on_progress, {"agent": agent, "state": "started"})
         try:
             stage = _invoke_stage(
                 executable, agent, run_id, database_password=database_password
@@ -255,6 +275,15 @@ def run_harness(run_id: str, *, database_password: str) -> HarnessExecution:
                     "sessionId": stage.session_id,
                 },
             )
+        _report_progress(
+            on_progress,
+            {
+                "agent": agent,
+                "state": "completed",
+                "status": after,
+                "elapsedMs": stage.elapsed_ms,
+            },
+        )
     else:
         raise AgentRuntimeError(
             "Harness stage budget exhausted", details={"runId": run_id}

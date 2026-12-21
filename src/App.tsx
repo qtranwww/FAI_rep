@@ -62,7 +62,15 @@ function SendIcon() {
 
 function Sidebar() {
   const dispatch = useAppDispatch()
-  const { filterStatus, history, prompt, root, rootStatus, toolStatus } = useAppSelector(
+  const {
+    filterStatus,
+    history,
+    progressMessage,
+    prompt,
+    root,
+    rootStatus,
+    toolStatus,
+  } = useAppSelector(
     (state) => state.workspace,
   )
   const inputDisabled = rootStatus === 'loading' || toolStatus === 'loading' || filterStatus === 'loading'
@@ -124,11 +132,11 @@ function Sidebar() {
             onChange={(event) => dispatch(setPrompt(event.target.value))}
             onKeyDown={handleKeyDown}
             placeholder={
-              rootStatus === 'loading'
+              progressMessage ?? (rootStatus === 'loading'
                 ? 'Loading...'
                 : toolStatus === 'loading'
                   ? 'Thinking...'
-                  : 'Enter prompt:'
+                  : 'Enter prompt:')
             }
             rows={3}
             disabled={inputDisabled}

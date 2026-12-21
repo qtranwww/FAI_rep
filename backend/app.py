@@ -1,10 +1,19 @@
-from flask import Flask, jsonify, request
+from queue import Empty, Queue
+from threading import Thread
+from typing import Any, Dict
+
+from flask import Flask, Response, jsonify, request
 
 from .db import connect, read_database_config
 from .canonical_service import preview_canonical_analysis
 from .semantic_catalog import capability_description
 from .artifact_engine import delete_child_artifact, filter_children
-from .harness_service import create_harness_child, create_harness_root
+from .harness_engine import start_run
+from .harness_service import (
+    _run_and_result,
+    create_harness_child,
+    create_harness_root,
+)
 
 
 def create_app() -> Flask:
@@ -23,6 +32,47 @@ def create_app() -> Flask:
         if details:
             payload["diagnostics"] = details
         return jsonify(payload), 503
+
+    def stream_run(run_id: str) -> Response:
+        events: Queue[tuple[str, Dict[str, Any]]] = Queue()
+
+        def worker() -> None:
+            try:
+                result = _run_and_result(
+                    run_id,
+                    on_progress=lambda payload: events.put(("progress", payload)),
+                )
+            except Exception as error:
+                payload: Dict[str, Any] = {"message": str(error)}
+                details = getattr(error, "details", None)
+                if details:
+                    payload["diagnostics"] = details
+                events.put(("error", payload))
+            else:
+                events.put(("result", result))
+
+        Thread(target=worker, daemon=True).start()
+
+        def generate():
+            while True:
+                try:
+                    name, payload = events.get(timeout=15)
+                except Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                encoded = app.json.dumps(payload, separators=(",", ":"))
+                yield f"event: {name}\ndata: {encoded}\n\n"
+                if name in {"result", "error"}:
+                    return
+
+        return Response(
+            generate(),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.get("/api/health")
     def health():
@@ -79,6 +129,43 @@ def create_app() -> Flask:
                     selection,
                 )
             )
+        except ValueError as error:
+            return validation_error(error)
+        except Exception as error:
+            return service_error(error)
+
+    @app.post("/api/analyses/root/stream")
+    def root_analysis_stream():
+        body = request.get_json(silent=True) or {}
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return jsonify({"message": "A non-empty prompt is required"}), 400
+        try:
+            run_id = start_run("root", prompt.strip())
+            return stream_run(run_id)
+        except ValueError as error:
+            return validation_error(error)
+        except Exception as error:
+            return service_error(error)
+
+    @app.post("/api/analyses/child/stream")
+    def child_analysis_stream():
+        body = request.get_json(silent=True) or {}
+        root_artifact_id = body.get("rootArtifactId")
+        prompt = body.get("prompt")
+        selection = body.get("selection")
+        if not isinstance(root_artifact_id, str) or not root_artifact_id:
+            return jsonify({"message": "rootArtifactId is required"}), 400
+        if not isinstance(prompt, str) or not prompt.strip():
+            return jsonify({"message": "A non-empty prompt is required"}), 400
+        try:
+            run_id = start_run(
+                "child",
+                prompt.strip(),
+                root_artifact_id=root_artifact_id,
+                selection=selection,
+            )
+            return stream_run(run_id)
         except ValueError as error:
             return validation_error(error)
         except Exception as error:

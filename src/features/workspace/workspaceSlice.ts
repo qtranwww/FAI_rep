@@ -1,4 +1,5 @@
 import {
+  createAction,
   createAsyncThunk,
   createSlice,
   type PayloadAction,
@@ -16,27 +17,105 @@ import type {
   RootAnalysisResponse,
 } from './types'
 
+interface StageProgress {
+  agent?: string
+  state?: string
+}
+
+class AnalysisStreamError extends Error {}
+
+export const setProgressMessage = createAction<string | null>(
+  'workspace/setProgressMessage',
+)
+
+function stageProgressLabel(progress: StageProgress): string | null {
+  if (progress.agent === 'stage-driver' && progress.state === 'finalizing') {
+    return 'Saving…'
+  }
+  if (progress.state !== 'started') return null
+  if (progress.agent === 'canvas-planner') return 'Planning…'
+  if (progress.agent === 'canvas-executor') return 'Running query…'
+  if (progress.agent === 'canvas-visualizer') return 'Choosing chart…'
+  if (progress.agent === 'canvas-evaluator') return 'Checking result…'
+  return null
+}
+
+async function postAnalysisStream<Result>(
+  url: string,
+  body: unknown,
+  onProgress: (progress: StageProgress) => void,
+): Promise<Result> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({})) as { message?: string }
+    throw new AnalysisStreamError(payload.message ?? 'Analysis failed.')
+  }
+  if (!response.body) {
+    throw new AnalysisStreamError('Analysis stream is unavailable.')
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  while (true) {
+    const { done, value } = await reader.read()
+    buffer += decoder.decode(value, { stream: !done })
+    let boundary = buffer.indexOf('\n\n')
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary)
+      buffer = buffer.slice(boundary + 2)
+      boundary = buffer.indexOf('\n\n')
+      if (!frame || frame.startsWith(':')) continue
+      let eventName = ''
+      const dataLines: string[] = []
+      for (const line of frame.split('\n')) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim()
+        if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+      }
+      if (!eventName || dataLines.length === 0) continue
+      let payload: unknown
+      try {
+        payload = JSON.parse(dataLines.join('\n'))
+      } catch {
+        throw new AnalysisStreamError('Analysis stream returned invalid data.')
+      }
+      if (eventName === 'progress') {
+        onProgress(payload as StageProgress)
+      } else if (eventName === 'error') {
+        const error = payload as { message?: string }
+        throw new AnalysisStreamError(error.message ?? 'Analysis failed.')
+      } else if (eventName === 'result') {
+        return payload as Result
+      }
+    }
+    if (done) break
+  }
+  throw new AnalysisStreamError('Analysis stream ended without a result.')
+}
+
 export const createRootAnalysis = createAsyncThunk<
   RootAnalysisResponse,
   string,
   { rejectValue: string }
->('workspace/createRootAnalysis', async (prompt, { rejectWithValue }) => {
+>('workspace/createRootAnalysis', async (prompt, { dispatch, rejectWithValue }) => {
   try {
-    const response = await fetch('/api/analyses/root', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt }),
-    })
-    const body = (await response.json()) as RootAnalysisResponse & {
-      message?: string
-    }
-    if (!response.ok) {
-      return rejectWithValue(body.message ?? 'Root analysis failed.')
-    }
-    return body
-  } catch {
+    return await postAnalysisStream<RootAnalysisResponse>(
+      '/api/analyses/root/stream',
+      { prompt },
+      (progress) => {
+        const label = stageProgressLabel(progress)
+        if (label) dispatch(setProgressMessage(label))
+      },
+    )
+  } catch (error) {
     return rejectWithValue(
-      'Cannot reach the Flask API. Start the backend and try again.',
+      error instanceof AnalysisStreamError
+        ? error.message
+        : 'Cannot reach the Flask API. Start the backend and try again.',
     )
   }
 })
@@ -51,23 +130,21 @@ export const createChildAnalysis = createAsyncThunk<
   ChildAnalysisResponse,
   ChildRequest,
   { rejectValue: string }
->('workspace/createChildAnalysis', async (request, { rejectWithValue }) => {
+>('workspace/createChildAnalysis', async (request, { dispatch, rejectWithValue }) => {
   try {
-    const response = await fetch('/api/analyses/child', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(request),
-    })
-    const body = (await response.json()) as ChildAnalysisResponse & {
-      message?: string
-    }
-    if (!response.ok) {
-      return rejectWithValue(body.message ?? 'Child analysis failed.')
-    }
-    return body
-  } catch {
+    return await postAnalysisStream<ChildAnalysisResponse>(
+      '/api/analyses/child/stream',
+      request,
+      (progress) => {
+        const label = stageProgressLabel(progress)
+        if (label) dispatch(setProgressMessage(label))
+      },
+    )
+  } catch (error) {
     return rejectWithValue(
-      'Cannot reach the Flask API. Start the backend and try again.',
+      error instanceof AnalysisStreamError
+        ? error.message
+        : 'Cannot reach the Flask API. Start the backend and try again.',
     )
   }
 })
@@ -145,6 +222,7 @@ interface WorkspaceState {
   toolStatus: 'idle' | 'loading'
   filterStatus: 'idle' | 'loading'
   deletingArtifactIds: string[]
+  progressMessage: string | null
 }
 
 const initialState: WorkspaceState = {
@@ -161,6 +239,7 @@ const initialState: WorkspaceState = {
   toolStatus: 'idle',
   filterStatus: 'idle',
   deletingArtifactIds: [],
+  progressMessage: null,
 }
 
 function addHistory(
@@ -245,15 +324,20 @@ const workspaceSlice = createSlice({
   },
   extraReducers: (builder) => {
     builder
+      .addCase(setProgressMessage, (state, action) => {
+        state.progressMessage = action.payload
+      })
       .addCase(createRootAnalysis.pending, (state, action) => {
         if (state.root || state.rootStatus === 'loading') return
         state.rootStatus = 'loading'
+        state.progressMessage = null
         state.prompt = ''
         addHistory(state, 'question', action.meta.arg.trim())
       })
       .addCase(createRootAnalysis.fulfilled, (state, action) => {
         if (state.root) {
           state.rootStatus = 'idle'
+          state.progressMessage = null
           return
         }
         state.root = {
@@ -274,6 +358,7 @@ const workspaceSlice = createSlice({
           provenance: action.payload.provenance,
         }
         state.rootStatus = 'idle'
+        state.progressMessage = null
         addHistory(state, 'success', 'Created BM1 with materialized Root Scope.')
         if (action.payload.adaptationNotice) {
           addHistory(state, 'notice', action.payload.adaptationNotice)
@@ -281,11 +366,13 @@ const workspaceSlice = createSlice({
       })
       .addCase(createRootAnalysis.rejected, (state, action) => {
         state.rootStatus = 'idle'
+        state.progressMessage = null
         addHistory(state, 'error', action.payload ?? 'Root analysis failed.')
       })
       .addCase(createChildAnalysis.pending, (state, action) => {
         if (state.toolStatus === 'loading') return
         state.toolStatus = 'loading'
+        state.progressMessage = null
         state.prompt = ''
         state.selectionAnchor = null
         addHistory(state, 'question', action.meta.arg.prompt.trim())
@@ -293,6 +380,7 @@ const workspaceSlice = createSlice({
       .addCase(createChildAnalysis.fulfilled, (state, action) => {
         if (!state.root) {
           state.toolStatus = 'idle'
+          state.progressMessage = null
           return
         }
         const child: AnalysisArtifact = {
@@ -319,6 +407,7 @@ const workspaceSlice = createSlice({
           linkedSelection: child.linkedSelection,
         }
         state.toolStatus = 'idle'
+        state.progressMessage = null
         addHistory(state, 'success', `Created ${child.id}; validation passed.`)
         if (action.payload.adaptationNotice) {
           addHistory(state, 'notice', action.payload.adaptationNotice)
@@ -326,6 +415,7 @@ const workspaceSlice = createSlice({
       })
       .addCase(createChildAnalysis.rejected, (state, action) => {
         state.toolStatus = 'idle'
+        state.progressMessage = null
         addHistory(state, 'error', action.payload ?? 'Child analysis failed.')
       })
       .addCase(applyFiltering.pending, (state, action) => {

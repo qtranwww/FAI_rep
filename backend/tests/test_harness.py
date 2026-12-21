@@ -16,6 +16,7 @@ from backend.agent_runtime import (
     _invoke_stage,
     run_harness,
 )
+from backend.app import create_app
 from backend.analytics_compiler import compile_lineage_query, compile_plan
 from backend.canvas_mcp_server import TOOLS, _error, _result
 from backend.canonical_plan import canonical_plan_from_dict
@@ -1189,15 +1190,68 @@ class HarnessTest(unittest.TestCase):
             )
             return {"ok": True, "artifactId": "artifact-1"}
 
+        progress_events = []
+
+        def progress(payload):
+            progress_events.append(payload)
+            raise RuntimeError("progress callbacks are non-critical")
+
         with patch("backend.agent_runtime.shutil.which", return_value="opencode"), patch(
             "backend.agent_runtime._invoke_stage", side_effect=invoke
         ), patch("backend.harness_engine.finalize_run", side_effect=finalize):
-            result = run_harness(run_id, database_password="secret")
+            result = run_harness(
+                run_id, database_password="secret", on_progress=progress
+            )
         self.assertEqual(
             order, ["canvas-planner", "canvas-executor", "canvas-evaluator"]
         )
         self.assertEqual(get_run_summary(run_id)["status"], "finalized")
         self.assertEqual(len(result.stages), 3)
+        self.assertEqual(
+            progress_events,
+            [
+                {"agent": "canvas-planner", "state": "started"},
+                {
+                    "agent": "canvas-planner", "state": "completed",
+                    "status": "planned", "elapsedMs": 1.0,
+                },
+                {"agent": "canvas-executor", "state": "started"},
+                {
+                    "agent": "canvas-executor", "state": "completed",
+                    "status": "executed", "elapsedMs": 1.0,
+                },
+                {"agent": "canvas-evaluator", "state": "started"},
+                {
+                    "agent": "canvas-evaluator", "state": "completed",
+                    "status": "evaluation_accept", "elapsedMs": 1.0,
+                },
+                {"agent": "stage-driver", "state": "finalizing"},
+            ],
+        )
+
+    @patch("backend.app._run_and_result")
+    @patch("backend.app.start_run", return_value="run-stream")
+    def test_root_stream_emits_progress_before_result(self, _start_run, run_result):
+        def execute(_run_id, *, on_progress):
+            on_progress({"agent": "canvas-planner", "state": "started"})
+            on_progress({
+                "agent": "canvas-planner", "state": "completed",
+                "status": "planned", "elapsedMs": 12.5,
+            })
+            return {"artifactId": "artifact-stream"}
+
+        run_result.side_effect = execute
+        client = create_app().test_client()
+        response = client.post(
+            "/api/analyses/root/stream", json={"prompt": "annual publications"}
+        )
+        body = response.get_data(as_text=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "text/event-stream")
+        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        self.assertEqual(response.headers["X-Accel-Buffering"], "no")
+        self.assertLess(body.index("event: progress"), body.index("event: result"))
+        self.assertIn('"artifactId":"artifact-stream"', body)
 
     def test_mcp_writer_round_trips_unicode_on_utf8_and_cp1252(self):
         value = {

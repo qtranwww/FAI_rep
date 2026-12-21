@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 from .agent_runtime import run_harness
 from .db import read_database_config
@@ -6,9 +6,15 @@ from .harness_engine import public_run, start_run
 from .harness_store import record_event
 
 
-def _run_and_result(run_id: str) -> Dict[str, Any]:
+def _run_and_result(
+    run_id: str,
+    *,
+    on_progress: Optional[Callable[[dict], None]] = None,
+) -> Dict[str, Any]:
     execution = run_harness(
-        run_id, database_password=read_database_config().password
+        run_id,
+        database_password=read_database_config().password,
+        on_progress=on_progress,
     )
     record_event(run_id, "opencode", "ordered_stage_driver", True, execution.trace())
     state = public_run(run_id, include_events=True)
@@ -30,19 +36,24 @@ def _run_and_result(run_id: str) -> Dict[str, Any]:
     raise ValueError(reason or f"Analysis run stopped at {state['status']}")
 
 
-def create_harness_root(prompt: str) -> Dict[str, Any]:
-    return _run_and_result(start_run("root", prompt))
+def create_harness_root(
+    prompt: str, *, on_progress: Optional[Callable[[dict], None]] = None
+) -> Dict[str, Any]:
+    return _run_and_result(start_run("root", prompt), on_progress=on_progress)
 
 
 def create_harness_child(
     root_artifact_id: str,
     prompt: str,
     selection: Optional[Dict[str, Any]],
+    *,
+    on_progress: Optional[Callable[[dict], None]] = None,
 ) -> Dict[str, Any]:
     return _run_and_result(
         start_run(
             "child", prompt,
             root_artifact_id=root_artifact_id,
             selection=selection,
-        )
+        ),
+        on_progress=on_progress,
     )
