@@ -17,7 +17,11 @@ from backend.agent_runtime import (
 from backend.analytics_compiler import compile_lineage_query, compile_plan
 from backend.canvas_mcp_server import TOOLS, _error, _result
 from backend.canonical_plan import canonical_plan_from_dict
-from backend.artifact_engine import filter_children, reconcile_metric_evidence
+from backend.artifact_engine import (
+    delete_child_artifact,
+    filter_children,
+    reconcile_metric_evidence,
+)
 from backend.field_resolver import resolve_operation_values
 from backend.harness_engine import (
     execute_draft,
@@ -1177,6 +1181,85 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual(result["children"], [])
         self.assertEqual(result["diagnostics"]["agentDelegations"], 0)
         self.assertEqual(result["diagnostics"]["toolCallCount"], 0)
+
+    @patch("backend.artifact_engine.read_database_config", return_value=object())
+    @patch("backend.artifact_engine.connect")
+    def test_delete_child_removes_membership_and_keeps_numbering_tombstone(
+        self, connect, _config
+    ):
+        statements = []
+
+        class Cursor:
+            def execute(self, sql, parameters):
+                statements.append((" ".join(sql.split()), parameters))
+
+            def fetchone(self):
+                return {
+                    "node_id": "BM2",
+                    "kind": "child",
+                    "plan_json": {"canonicalPlan": {"planVersion": 2}},
+                }
+
+            def close(self): pass
+
+        class Connection:
+            committed = False
+            def cursor(self, **_kwargs): return Cursor()
+            def commit(self): self.committed = True
+            def __enter__(self): return self
+            def __exit__(self, *_args): pass
+
+        connection = Connection()
+        connect.return_value = connection
+        result = delete_child_artifact("artifact-2")
+        self.assertEqual(result["nodeId"], "BM2")
+        self.assertTrue(result["deleted"])
+        self.assertTrue(connection.committed)
+        self.assertTrue(any(
+            statement.startswith("DELETE FROM artifact_mark_membership")
+            for statement, _ in statements
+        ))
+        update = next(
+            parameters for statement, parameters in statements
+            if statement.startswith("UPDATE analysis_artifacts")
+        )
+        self.assertIn("deletedAt", json.loads(update[0]))
+
+    @patch("backend.artifact_engine.execute_candidate")
+    @patch("backend.artifact_engine.read_database_config", return_value=object())
+    @patch("backend.artifact_engine.root_context")
+    @patch("backend.artifact_engine.connect")
+    def test_filtering_skips_deleted_child(
+        self, connect, root_context, _config, execute_candidate
+    ):
+        root_context.return_value = {
+            "linkedSelection": {"startYear": 2021, "endYear": 2022},
+            "datasetAvailability": {"work_count": 10},
+        }
+
+        class Cursor:
+            def execute(self, *_args): pass
+            def fetchall(self):
+                return [{
+                    "id": "artifact-2",
+                    "node_id": "BM2",
+                    "plan_json": {"deletedAt": "2026-12-20T00:00:00+00:00"},
+                }]
+            def close(self): pass
+
+        class Connection:
+            def cursor(self, **_kwargs): return Cursor()
+            def commit(self): pass
+            def __enter__(self): return self
+            def __exit__(self, *_args): pass
+
+        connect.return_value = Connection()
+        result = filter_children(
+            "root-1", {"startYear": 2021, "endYear": 2022}
+        )
+        self.assertEqual(result["children"], [])
+        self.assertEqual(result["diagnostics"]["childCount"], 0)
+        execute_candidate.assert_not_called()
 
     @patch("backend.agent_runtime.shutil.which", return_value="opencode")
     @patch("backend.agent_runtime.subprocess.run")

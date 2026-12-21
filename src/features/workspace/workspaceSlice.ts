@@ -7,6 +7,7 @@ import type {
   AnalysisArtifact,
   AnalysisSelection,
   ChildAnalysisResponse,
+  DeleteAnalysisResponse,
   EffectiveParameters,
   FilterAnalysisResponse,
   HistoryEntry,
@@ -101,6 +102,35 @@ export const applyFiltering = createAsyncThunk<
   }
 })
 
+interface DeleteChildRequest {
+  artifactId: string
+  nodeId: string
+}
+
+export const deleteChildAnalysis = createAsyncThunk<
+  DeleteAnalysisResponse,
+  DeleteChildRequest,
+  { rejectValue: string }
+>('workspace/deleteChildAnalysis', async (request, { rejectWithValue }) => {
+  try {
+    const response = await fetch(
+      `/api/analyses/${encodeURIComponent(request.artifactId)}`,
+      { method: 'DELETE' },
+    )
+    const body = (await response.json()) as DeleteAnalysisResponse & {
+      message?: string
+    }
+    if (!response.ok) {
+      return rejectWithValue(body.message ?? 'Could not delete the BM.')
+    }
+    return body
+  } catch {
+    return rejectWithValue(
+      'Cannot reach the Flask API. Start the backend and try again.',
+    )
+  }
+})
+
 interface WorkspaceState {
   prompt: string
   root: AnalysisArtifact | null
@@ -114,6 +144,7 @@ interface WorkspaceState {
   rootStatus: 'idle' | 'loading'
   toolStatus: 'idle' | 'loading'
   filterStatus: 'idle' | 'loading'
+  deletingArtifactIds: string[]
 }
 
 const initialState: WorkspaceState = {
@@ -129,6 +160,7 @@ const initialState: WorkspaceState = {
   rootStatus: 'idle',
   toolStatus: 'idle',
   filterStatus: 'idle',
+  deletingArtifactIds: [],
 }
 
 function addHistory(
@@ -163,6 +195,13 @@ function getChildPosition(root: Position, childIndex: number): Position {
   if (direction === 1) return { x: root.x, y: root.y + verticalDistance }
   if (direction === 2) return { x: root.x - horizontalDistance, y: root.y }
   return { x: root.x, y: root.y - verticalDistance }
+}
+
+function childPositionIndex(nodeId: string, fallback: number): number {
+  const nodeNumber = Number(nodeId.slice(2))
+  return Number.isInteger(nodeNumber) && nodeNumber >= 2
+    ? nodeNumber - 2
+    : fallback
 }
 
 const workspaceSlice = createSlice({
@@ -267,7 +306,10 @@ const workspaceSlice = createSlice({
           prompt: action.meta.arg.prompt.trim(),
           plan: action.payload.plan,
           diagnostics: action.payload.diagnostics,
-          position: getChildPosition(state.root.position, state.children.length),
+          position: getChildPosition(
+            state.root.position,
+            childPositionIndex(action.payload.nodeId, state.children.length),
+          ),
           linkedSelection: action.payload.linkedSelection,
           data: action.payload.data,
           result: action.payload.result,
@@ -339,6 +381,28 @@ const workspaceSlice = createSlice({
       .addCase(applyFiltering.rejected, (state, action) => {
         state.filterStatus = 'idle'
         addHistory(state, 'error', action.payload ?? 'Filtering failed.')
+      })
+      .addCase(deleteChildAnalysis.pending, (state, action) => {
+        const artifactId = action.meta.arg.artifactId
+        if (!state.deletingArtifactIds.includes(artifactId)) {
+          state.deletingArtifactIds.push(artifactId)
+        }
+      })
+      .addCase(deleteChildAnalysis.fulfilled, (state, action) => {
+        state.deletingArtifactIds = state.deletingArtifactIds.filter(
+          (artifactId) => artifactId !== action.payload.artifactId,
+        )
+        state.children = state.children.filter(
+          (child) => child.serverArtifactId !== action.payload.artifactId,
+        )
+        delete state.effectiveParameters[action.payload.nodeId]
+        addHistory(state, 'success', `Deleted ${action.payload.nodeId}.`)
+      })
+      .addCase(deleteChildAnalysis.rejected, (state, action) => {
+        state.deletingArtifactIds = state.deletingArtifactIds.filter(
+          (artifactId) => artifactId !== action.meta.arg.artifactId,
+        )
+        addHistory(state, 'error', action.payload ?? 'Could not delete the BM.')
       })
   },
 })

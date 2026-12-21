@@ -3,7 +3,7 @@ from flask import Flask, jsonify, request
 from .db import connect, read_database_config
 from .canonical_service import preview_canonical_analysis
 from .semantic_catalog import capability_description
-from .artifact_engine import filter_children
+from .artifact_engine import delete_child_artifact, filter_children
 from .harness_service import create_harness_child, create_harness_root
 
 
@@ -94,6 +94,15 @@ def create_app() -> Flask:
 
         try:
             return jsonify(filter_children(root_artifact_id, selection))
+        except ValueError as error:
+            return validation_error(error)
+        except Exception as error:
+            return service_error(error)
+
+    @app.delete("/api/analyses/<artifact_id>")
+    def delete_analysis(artifact_id: str):
+        try:
+            return jsonify(delete_child_artifact(artifact_id))
         except ValueError as error:
             return validation_error(error)
         except Exception as error:

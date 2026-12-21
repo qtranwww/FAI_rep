@@ -226,6 +226,13 @@ export interface FilterAnalysisResponse {
   message?: string
 }
 
+export interface DeleteAnalysisResponse {
+  artifactId: string
+  nodeId: string
+  deleted: true
+  alreadyDeleted: boolean
+}
+
 export interface HistoryEntry {
   id: number
   type: 'question' | 'success' | 'notice' | 'error'

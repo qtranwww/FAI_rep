@@ -12,6 +12,7 @@ import {
   clearSelectionAnchor,
   completeSelection,
   createChildAnalysis,
+  deleteChildAnalysis,
   setCurrentSelection,
 } from '../features/workspace/workspaceSlice'
 import type {
@@ -93,11 +94,13 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
   const [question, setQuestion] = useState('')
   const {
     currentSelection,
+    deletingArtifactIds,
     filterStatus,
     root,
     selectionAnchor,
     toolStatus,
   } = useAppSelector((state) => state.workspace)
+  const deleting = deletingArtifactIds.includes(artifact.serverArtifactId)
   const handleSelectionChange = useCallback(
     (selection: AnalysisSelection | null) => dispatch(setCurrentSelection(selection)),
     [dispatch],
@@ -165,6 +168,18 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
     )
   }
 
+  function deleteChild() {
+    if (
+      artifact.kind !== 'child' ||
+      deleting ||
+      !window.confirm(`Delete ${artifact.id}?`)
+    ) return
+    void dispatch(deleteChildAnalysis({
+      artifactId: artifact.serverArtifactId,
+      nodeId: artifact.id,
+    }))
+  }
+
   return (
     <>
       <article className="analysis-node">
@@ -178,7 +193,21 @@ export function AnalysisNode({ data }: NodeProps<AnalysisFlowNode>) {
         ) : null}
         <header className="analysis-node__header">
           <span>{artifact.id}</span>
-          <span className="source-label">{artifact.sourceLabel}</span>
+          <div className="analysis-node__header-actions nodrag">
+            <span className="source-label">{artifact.sourceLabel}</span>
+            {artifact.kind === 'child' ? (
+              <button
+                type="button"
+                className="analysis-node__delete"
+                aria-label={`Delete ${artifact.id}`}
+                title={`Delete ${artifact.id}`}
+                disabled={deleting}
+                onClick={deleteChild}
+              >
+                ×
+              </button>
+            ) : null}
+          </div>
         </header>
         <div className="analysis-node__body">
           <h2>{artifact.title}</h2>

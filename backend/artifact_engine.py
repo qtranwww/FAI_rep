@@ -6,6 +6,7 @@ the OpenCode harness; explicit Filtering reuses stored canonical plans here.
 
 import json
 from collections import defaultdict
+from datetime import datetime, timezone
 from time import perf_counter
 from typing import Any, Dict, List, Optional
 
@@ -372,6 +373,48 @@ def insert_lineage(cursor: Any, artifact_id: str, lineage: List[tuple[str, str]]
     return int(cursor.fetchone()["work_count"])
 
 
+def delete_child_artifact(artifact_id: str) -> Dict[str, Any]:
+    """Remove an active Child while retaining its node ID as a numbering tombstone."""
+    with connect(read_database_config()) as connection:
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT node_id, kind, plan_json FROM analysis_artifacts WHERE id = %s",
+            [artifact_id],
+        )
+        artifact = cursor.fetchone()
+        if artifact is None:
+            cursor.close()
+            raise ValueError("Unknown analysis artifact")
+        if artifact["kind"] != "child":
+            cursor.close()
+            raise ValueError("Only Child BM artifacts can be deleted")
+        stored = artifact["plan_json"]
+        if isinstance(stored, str):
+            stored = json.loads(stored)
+        already_deleted = bool(stored.get("deletedAt"))
+        if not already_deleted:
+            stored = {
+                **stored,
+                "deletedAt": datetime.now(timezone.utc).isoformat(),
+            }
+            cursor.execute(
+                "DELETE FROM artifact_mark_membership WHERE artifact_id = %s",
+                [artifact_id],
+            )
+            cursor.execute(
+                "UPDATE analysis_artifacts SET plan_json = %s WHERE id = %s",
+                [json.dumps(stored), artifact_id],
+            )
+            connection.commit()
+        cursor.close()
+    return {
+        "artifactId": artifact_id,
+        "nodeId": artifact["node_id"],
+        "deleted": True,
+        "alreadyDeleted": already_deleted,
+    }
+
+
 def filter_children(root_artifact_id: str, selection: Dict[str, Any]) -> Dict[str, Any]:
     started_at = perf_counter()
     context = root_context(root_artifact_id, selection)
@@ -390,6 +433,8 @@ def filter_children(root_artifact_id: str, selection: Dict[str, Any]) -> Dict[st
             stored = child["plan_json"]
             if isinstance(stored, str):
                 stored = json.loads(stored)
+            if stored.get("deletedAt"):
+                continue
             canonical = stored.get("canonicalPlan")
             if not isinstance(canonical, dict):
                 raise ValueError("A Child artifact has no canonical plan")
