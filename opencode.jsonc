@@ -54,16 +54,6 @@
         { "action": "canvas_executor_execute", "resource": "*", "effect": "allow" }
       ]
     },
-    "canvas-data": {
-      "description": "Executes the stored validated analysis through the controlled deterministic engine.",
-      "mode": "subagent",
-      "model": "openrouter/z-ai/glm-5.3#low",
-      "system": "Diagnose or execute the stored validated draft only when canvas-executor explicitly delegates a non-routine data task. Use executor_execute; the tool owns SQL and scope. Report the real outcome without transforming results.",
-      "permissions": [
-        { "action": "*", "resource": "*", "effect": "deny" },
-        { "action": "canvas_executor_execute", "resource": "*", "effect": "allow" }
-      ]
-    },
     "canvas-visualizer": {
       "description": "Checks actual result fields and selects/refines a supported Canvas chart.",
       "mode": "subagent",
